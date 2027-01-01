@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0f766e"/>
+      <stop offset="1" stop-color="#134e4a"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="32" y1="24" x2="98" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fdfbf7"/>
+      <stop offset="1" stop-color="#f3e8d2"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="30" fill="url(#bg)"/>
+  <rect x="12" y="12" width="104" height="104" rx="24" stroke="#f7f3eb" stroke-opacity="0.22" stroke-width="2"/>
+  <!-- Boutique Hanger -->
+  <path d="M56 36 C56 30.5 60 27 64.5 27 C69 27 72.5 30 72.5 34.5 C72.5 38.5 69.5 41 64 43.5 L64 51" stroke="url(#gold)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 51 L26 76 C22.5 78.3 24.1 84 28.4 84 L99.6 84 C103.9 84 105.5 78.3 102 76 L64 51 Z" stroke="url(#gold)" stroke-width="5.5" stroke-linejoin="round" fill="#fdfbf7" fill-opacity="0.1"/>
+  <!-- Subtle AI Stylist Sparkle -->
+  <path d="M96 28 L98.5 35.5 L106 38 L98.5 40.5 L96 48 L93.5 40.5 L86 38 L93.5 35.5 Z" fill="#f59e0b"/>
+</svg>
