@@ -29,7 +29,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 			"version":           s.Opts.AppCommit,
 			"google_enabled":    authSvc.GoogleEnabled(),
 			"dev_login_enabled": s.Cfg.DevLogin,
-			"ai_enabled":        s.Opts.AIEnabled(),
+			"ai_enabled":        s.AI.Enabled(),
 			"ai_model":          s.Opts.GeminiModel,
 			"image_model":       s.Opts.GeminiImageModel,
 		})
@@ -280,7 +280,7 @@ func (s *Service) handleStudioPolish(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if !s.AI.Enabled() {
+	if !s.AI.ImageEnabled() {
 		writeErr(w, http.StatusServiceUnavailable, "Studio Polish requires GEMINI_API_KEY")
 		return
 	}
@@ -1110,7 +1110,7 @@ func (s *Service) handlePrepareTryOnAvatar(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if !s.AI.Enabled() {
+	if !s.AI.ImageEnabled() {
 		writeErr(w, http.StatusServiceUnavailable, "Fitting Room model preparation requires GEMINI_API_KEY")
 		return
 	}
@@ -1177,7 +1177,7 @@ func (s *Service) handleRenderTryOn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	if !s.AI.Enabled() {
+	if !s.AI.ImageEnabled() {
 		writeErr(w, http.StatusServiceUnavailable, "Virtual Try-On requires GEMINI_API_KEY")
 		return
 	}
@@ -1288,7 +1288,7 @@ func (s *Service) handleExploreDiscover(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !s.AI.Enabled() {
-		writeErr(w, http.StatusServiceUnavailable, "AI Style Explore requires GEMINI_API_KEY")
+		writeErr(w, http.StatusServiceUnavailable, "AI Style Explore requires AI provider configuration")
 		return
 	}
 	var req ExploreDiscoverRequest

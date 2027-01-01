@@ -443,7 +443,7 @@ func (s *Service) execClosetSyncRoutine(
 						currentHashesForTile[existing.SourceImageHash] = true
 					}
 					// If auto_polish is enabled and item has not been polished yet, polish up to budget
-					if rt.AutoPolish && !existing.HasPolished && s.AI.Enabled() && (added+updated) < maxRoutineNewPhotosPerRun {
+					if rt.AutoPolish && !existing.HasPolished && s.AI.ImageEnabled() && (added+updated) < maxRoutineNewPhotosPerRun {
 						if _, polErr := s.StudioPolishItem(ctx, userID, existing.ID); polErr == nil {
 							updated++
 							addLog("ok", fmt.Sprintf("Studio Polished existing item %q", existing.Title))
@@ -487,7 +487,7 @@ func (s *Service) execClosetSyncRoutine(
 				existingByHash[hash] = *item
 				addLog("ok", fmt.Sprintf("Added %q (%s)", item.Title, item.GarmentSlot))
 
-				if rt.AutoPolish && s.AI.Enabled() {
+				if rt.AutoPolish && s.AI.ImageEnabled() {
 					if polItem, polErr := s.StudioPolishItem(ctx, userID, item.ID); polErr == nil {
 						addLog("ok", fmt.Sprintf("Studio Polished %q for Virtual Try-On", polItem.Title))
 						highlights = append(highlights, "Added & polished "+polItem.Title)
@@ -520,7 +520,7 @@ func (s *Service) execClosetSyncRoutine(
 			currentHashesForTile[hash] = true
 
 			if existing, ok := existingByRef[photoKey]; ok {
-				if rt.AutoPolish && !existing.HasPolished && s.AI.Enabled() && (added+updated) < maxRoutineNewPhotosPerRun {
+				if rt.AutoPolish && !existing.HasPolished && s.AI.ImageEnabled() && (added+updated) < maxRoutineNewPhotosPerRun {
 					if _, polErr := s.StudioPolishItem(ctx, userID, existing.ID); polErr == nil {
 						updated++
 						addLog("ok", fmt.Sprintf("Studio Polished %q", existing.Title))
@@ -553,7 +553,7 @@ func (s *Service) execClosetSyncRoutine(
 			existingByHash[hash] = *item
 			addLog("ok", fmt.Sprintf("Added %q from tile %q", item.Title, tile.Title))
 
-			if rt.AutoPolish && s.AI.Enabled() {
+			if rt.AutoPolish && s.AI.ImageEnabled() {
 				if polItem, polErr := s.StudioPolishItem(ctx, userID, item.ID); polErr == nil {
 					addLog("ok", fmt.Sprintf("Studio Polished %q for Virtual Try-On", polItem.Title))
 					highlights = append(highlights, "Added & polished "+polItem.Title)
@@ -615,8 +615,8 @@ func (s *Service) execAIRoutine(
 	compact := buildCompactCatalog(items, false)
 	wardrobeJSON, _ := json.Marshal(compact)
 
-	addLog("info", fmt.Sprintf("Analyzing %d linked tile(s) and %d closet piece(s) with Gemini", len(tiles), len(items)))
-	return s.AI.RunCustomRoutineAI(ctx, rt, tilesText, string(wardrobeJSON))
+	addLog("info", fmt.Sprintf("Analyzing %d linked tile(s) and %d closet piece(s) with AI", len(tiles), len(items)))
+	return s.AI.RunCustomRoutineAI(ctx, userID, rt, tilesText, string(wardrobeJSON))
 }
 
 // StartRoutineScheduler runs a lightweight background goroutine checking due scheduled AI routines.

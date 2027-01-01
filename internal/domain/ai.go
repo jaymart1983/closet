@@ -1,21 +1,20 @@
 package domain
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 )
-
-const geminiAPIBase = "https://generativelanguage.googleapis.com/v1beta/models"
 
 // ErrSafetyFiltered is returned when Gemini declines to generate/edit an image due to safety filters.
 var ErrSafetyFiltered = errors.New("image generation was filtered by AI safety guidelines")
@@ -43,34 +42,107 @@ type TryOnGarmentInput struct {
 	Bytes    []byte
 }
 
-// AIClient handles Gemini Vision auto-tagging, Studio Polish image generation,
-// Virtual Try-On, Grounded Style Explore, AI Stylist chat, and Smart Packing List planning.
+// AIClient handles AI Vision auto-tagging, Studio Polish image generation,
+// Virtual Try-On, Grounded Style Explore, AI Stylist chat, and Smart Packing List planning
+// via platform/pkg/ai (AI_PROVIDER=agy with automatic Gemini fallback, plus direct Gemini API for image models).
 type AIClient struct {
+	aiCfg        *ai.Config
+	appSlug      string
 	apiKey       string
 	defaultModel string
 	imageModel   string
 	httpClient   *http.Client
 }
 
-// NewAIClient creates a Gemini REST client.
+// NewAIClient creates an AIClient using env-loaded pkg/ai settings with an optional Gemini API key override.
 func NewAIClient(apiKey, defaultModel, imageModel string) *AIClient {
-	if defaultModel == "" {
-		defaultModel = "gemini-2.5-flash"
+	return NewAIClientFromConfig(nil, apiKey, defaultModel, imageModel)
+}
+
+// NewAIClientFromConfig creates an AIClient wired to platform config (AI_PROVIDER, AI_BRIDGE_URL, AI_BRIDGE_TOKEN, GEMINI_API_KEY).
+func NewAIClientFromConfig(cfg *config.Config, apiKey, defaultModel, imageModel string) *AIClient {
+	aiCfg := ai.FromPlatformConfig(cfg)
+	if trimmedKey := strings.TrimSpace(apiKey); trimmedKey != "" {
+		aiCfg.GeminiAPIKey = trimmedKey
 	}
-	if imageModel == "" {
+	if strings.TrimSpace(defaultModel) == "" {
+		defaultModel = aiCfg.GeminiModel
+		if defaultModel == "" {
+			defaultModel = "gemini-2.5-flash"
+		}
+	} else {
+		aiCfg.GeminiModel = strings.TrimSpace(defaultModel)
+	}
+	if strings.TrimSpace(imageModel) == "" {
 		imageModel = "gemini-2.5-flash-image"
 	}
+	appSlug := aiCfg.AppSlug
+	if appSlug == "" {
+		appSlug = "closet"
+		aiCfg.AppSlug = appSlug
+	}
 	return &AIClient{
-		apiKey:       strings.TrimSpace(apiKey),
+		aiCfg:        &aiCfg,
+		appSlug:      appSlug,
+		apiKey:       aiCfg.GeminiAPIKey,
 		defaultModel: defaultModel,
 		imageModel:   imageModel,
 		httpClient:   &http.Client{Timeout: 95 * time.Second},
 	}
 }
 
-// Enabled reports whether a Gemini API key is configured.
+// Enabled reports whether an AI provider (agy bridge or Gemini API key) is configured.
 func (a *AIClient) Enabled() bool {
-	return a != nil && a.apiKey != ""
+	if a == nil {
+		return false
+	}
+	if a.aiCfg != nil {
+		cfg := *a.aiCfg
+		if a.apiKey != "" && cfg.GeminiAPIKey == "" {
+			cfg.GeminiAPIKey = a.apiKey
+		}
+		return cfg.IsConfigured()
+	}
+	return ai.IsConfigured(a.apiKey)
+}
+
+// ImageEnabled reports whether a Gemini API key is configured for image generation/editing models.
+func (a *AIClient) ImageEnabled() bool {
+	if a == nil {
+		return false
+	}
+	if strings.TrimSpace(a.apiKey) != "" {
+		return true
+	}
+	if a.aiCfg != nil && strings.TrimSpace(a.aiCfg.GeminiAPIKey) != "" {
+		return true
+	}
+	return strings.TrimSpace(ai.LoadConfig().GeminiAPIKey) != ""
+}
+
+func (a *AIClient) callOptions(ctx context.Context, userID, threadID string) ai.GeminiCallOptions {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		if u, ok := auth.UserFromContext(ctx); ok && u != nil {
+			uid = strings.TrimSpace(u.ID)
+		}
+	}
+	slug := strings.TrimSpace(a.appSlug)
+	if slug == "" {
+		slug = "closet"
+	}
+	var cfg ai.Config
+	if a.aiCfg != nil {
+		cfg = *a.aiCfg
+	}
+	return ai.GeminiCallOptions{
+		Config:       cfg,
+		AppSlug:      slug,
+		UserID:       uid,
+		ThreadID:     strings.TrimSpace(threadID),
+		GeminiAPIKey: a.apiKey,
+		HTTPClient:   a.httpClient,
+	}
 }
 
 func (a *AIClient) resolveModel(requested string) string {
@@ -98,10 +170,10 @@ func (a *AIClient) imageModelsOrder() []string {
 	return models
 }
 
-// AnalyzeGarment runs Gemini Vision on a garment photo to auto-tag wardrobe metadata including garment_slot.
-func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeType string) (*GarmentAnalysis, error) {
+// AnalyzeGarment runs AI Vision on a garment photo to auto-tag wardrobe metadata including garment_slot.
+func (a *AIClient) AnalyzeGarment(ctx context.Context, userID string, imageBytes []byte, mimeType string) (*GarmentAnalysis, error) {
 	if !a.Enabled() {
-		return nil, errors.New("gemini api key is not configured")
+		return nil, errors.New("ai provider is not configured")
 	}
 	if mimeType == "" {
 		mimeType = "image/jpeg"
@@ -143,7 +215,7 @@ func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeTy
 		},
 	}
 
-	rawText, err := a.generateText(ctx, a.defaultModel, payload)
+	rawText, err := a.generateText(ctx, userID, "", a.defaultModel, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +253,8 @@ func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeTy
 // StudioPolishGarment calls Gemini native image editing to render a crisp editorial flat-lay product shot
 // ready for both the Closet grid and Virtual Try-On layering.
 func (a *AIClient) StudioPolishGarment(ctx context.Context, imageBytes []byte, mimeType string) ([]byte, error) {
-	if !a.Enabled() {
-		return nil, errors.New("gemini api key is not configured")
+	if !a.ImageEnabled() {
+		return nil, errors.New("gemini api key is not configured for image generation")
 	}
 	if mimeType == "" {
 		mimeType = "image/jpeg"
@@ -205,8 +277,8 @@ func (a *AIClient) StudioPolishGarment(ctx context.Context, imageBytes []byte, m
 // PrepareFittingAvatar prepares a full-body photo for the Virtual Try-On Fitting Room.
 // mode == "lighting_only" skips basewear normalization and only cleans up studio lighting & backdrop.
 func (a *AIClient) PrepareFittingAvatar(ctx context.Context, imageBytes []byte, mimeType, mode string) ([]byte, error) {
-	if !a.Enabled() {
-		return nil, errors.New("gemini api key is not configured")
+	if !a.ImageEnabled() {
+		return nil, errors.New("gemini api key is not configured for image generation")
 	}
 	if mimeType == "" {
 		mimeType = "image/jpeg"
@@ -233,8 +305,8 @@ func (a *AIClient) PrepareFittingAvatar(ctx context.Context, imageBytes []byte, 
 
 // RenderVirtualTryOn composites the selected garments onto the user's fitting room avatar.
 func (a *AIClient) RenderVirtualTryOn(ctx context.Context, avatarBytes []byte, avatarMime string, garments []TryOnGarmentInput) ([]byte, error) {
-	if !a.Enabled() {
-		return nil, errors.New("gemini api key is not configured")
+	if !a.ImageEnabled() {
+		return nil, errors.New("gemini api key is not configured for image generation")
 	}
 	if len(garments) == 0 {
 		return nil, errors.New("select at least one garment to try on")
@@ -293,8 +365,8 @@ Create a photorealistic, full-body boutique fitting-room photograph of the EXACT
 // GenerateGarmentPreviewCard creates a clean boutique product flat-lay illustration/photo for an Explore item
 // when a retailer blocks image hotlinking so every Explore item is Try-On ready.
 func (a *AIClient) GenerateGarmentPreviewCard(ctx context.Context, title, brand, colorName, slot string) ([]byte, error) {
-	if !a.Enabled() {
-		return nil, errors.New("gemini api key is not configured")
+	if !a.ImageEnabled() {
+		return nil, errors.New("gemini api key is not configured for image generation")
 	}
 	prompt := fmt.Sprintf(
 		`Create a crisp boutique e-commerce studio product photograph (clean front-facing flat-lay on a solid soft warm-white background #FAF8F4, zero text, zero watermarks, zero models or hangers) of a single fashion item: %s (garment type: %s, color: %s, aesthetic inspired by %s). Soft even natural studio lighting with a very gentle shadow, realistic fabric texture and tailoring, centered cleanly for virtual try-on.`,
@@ -341,25 +413,11 @@ func (a *AIClient) callSingleImageModel(ctx context.Context, model string, parts
 	if err != nil {
 		return nil, err
 	}
-	endpoint := fmt.Sprintf("%s/%s:generateContent?key=%s", geminiAPIBase, model, a.apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	rawResp, err := ai.DoGeminiGenerateContent(ctx, a.callOptions(ctx, "", ""), model, bodyBytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("gemini image model %s failed: %w", model, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 28<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("gemini image model %s returned HTTP %d", model, resp.StatusCode)
-	}
+	respBytes := rawResp.Body
 
 	var parsed struct {
 		PromptFeedback *struct {
@@ -446,6 +504,7 @@ type ExploreAIResponse struct {
 // to find real, fashionable clothing items to shop and try on.
 func (a *AIClient) ExploreShopWithGrounding(
 	ctx context.Context,
+	userID string,
 	requestedModel string,
 	mode string,
 	userPrompt string,
@@ -456,7 +515,7 @@ func (a *AIClient) ExploreShopWithGrounding(
 	inspoImages []InlineImageInput,
 ) (*ExploreAIResponse, string, error) {
 	if !a.Enabled() {
-		return nil, "", errors.New("gemini api key is not configured")
+		return nil, "", errors.New("ai provider is not configured")
 	}
 	model := a.resolveModel(requestedModel)
 
@@ -554,7 +613,7 @@ Return 6 diverse, real items.`,
 		},
 	}
 
-	rawText, groundingURLs, err := a.generateTextWithGrounding(ctx, model, payload)
+	rawText, groundingURLs, err := a.generateTextWithGrounding(ctx, userID, "", model, payload)
 	if err != nil {
 		// Graceful fallback without search tool if grounded search quota/model fails
 		delete(payload, "tools")
@@ -562,7 +621,7 @@ Return 6 diverse, real items.`,
 			"temperature":      0.5,
 			"responseMimeType": "application/json",
 		}
-		rawText, err = a.generateText(ctx, model, payload)
+		rawText, err = a.generateText(ctx, userID, "", model, payload)
 		if err != nil {
 			return nil, model, err
 		}
@@ -595,10 +654,10 @@ Return 6 diverse, real items.`,
 }
 
 // RunCustomRoutineAI executes a natural-language style_profile or custom AI Routine over linked tiles + wardrobe.
-func (a *AIClient) RunCustomRoutineAI(ctx context.Context, routine *AIRoutine, tilesContext, wardrobeContext string) (*RoutineSummary, error) {
+func (a *AIClient) RunCustomRoutineAI(ctx context.Context, userID string, routine *AIRoutine, tilesContext, wardrobeContext string) (*RoutineSummary, error) {
 	if !a.Enabled() {
 		return &RoutineSummary{
-			Message:    "Routine reviewed your linked tiles (configure GEMINI_API_KEY for AI analysis).",
+			Message:    "Routine reviewed your linked tiles (configure AI provider or GEMINI_API_KEY for AI analysis).",
 			FinishedAt: time.Now().UTC().Format(time.RFC3339),
 		}, nil
 	}
@@ -631,7 +690,7 @@ Return ONLY valid JSON:
 		},
 	}
 
-	raw, err := a.generateText(ctx, a.defaultModel, payload)
+	raw, err := a.generateText(ctx, userID, "", a.defaultModel, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +768,8 @@ func buildCompactCatalog(items []WardrobeItem, includeWearStats bool) []CompactW
 // StylistChat generates warm, practical outfit recommendations grounded in real wardrobe item IDs.
 func (a *AIClient) StylistChat(
 	ctx context.Context,
+	userID string,
+	threadID string,
 	requestedModel string,
 	prefs *StylistPreferences,
 	weather *WeatherSnapshot,
@@ -718,7 +779,7 @@ func (a *AIClient) StylistChat(
 	userPrompt string,
 ) (*StylistResponse, string, error) {
 	if !a.Enabled() {
-		return nil, "", errors.New("gemini api key is not configured")
+		return nil, "", errors.New("ai provider is not configured")
 	}
 	model := a.resolveModel(requestedModel)
 
@@ -819,7 +880,7 @@ STRICT RESPONSE RULES:
 		},
 	}
 
-	rawText, err := a.generateText(ctx, model, payload)
+	rawText, err := a.generateText(ctx, userID, threadID, model, payload)
 	if err != nil {
 		return nil, model, err
 	}
@@ -862,6 +923,8 @@ type PackingAIResponse struct {
 // automatically incorporating the user's Personal Space Travel Essentials checklists.
 func (a *AIClient) GeneratePackingPlan(
 	ctx context.Context,
+	userID string,
+	threadID string,
 	requestedModel string,
 	destination string,
 	startDate string,
@@ -875,7 +938,7 @@ func (a *AIClient) GeneratePackingPlan(
 	userMessage string,
 ) (*PackingAIResponse, string, error) {
 	if !a.Enabled() {
-		return nil, "", errors.New("gemini api key is not configured")
+		return nil, "", errors.New("ai provider is not configured")
 	}
 	model := a.resolveModel(requestedModel)
 	if daysCount <= 0 {
@@ -969,7 +1032,7 @@ STRICT RESPONSE RULES:
 		},
 	}
 
-	rawText, err := a.generateText(ctx, model, payload)
+	rawText, err := a.generateText(ctx, userID, threadID, model, payload)
 	if err != nil {
 		return nil, model, err
 	}
@@ -1016,35 +1079,21 @@ STRICT RESPONSE RULES:
 	return &parsed, model, nil
 }
 
-func (a *AIClient) generateText(ctx context.Context, model string, payload map[string]any) (string, error) {
-	txt, _, err := a.generateTextWithGrounding(ctx, model, payload)
+func (a *AIClient) generateText(ctx context.Context, userID, threadID, model string, payload map[string]any) (string, error) {
+	txt, _, err := a.generateTextWithGrounding(ctx, userID, threadID, model, payload)
 	return txt, err
 }
 
-func (a *AIClient) generateTextWithGrounding(ctx context.Context, model string, payload map[string]any) (string, []string, error) {
+func (a *AIClient) generateTextWithGrounding(ctx context.Context, userID, threadID, model string, payload map[string]any) (string, []string, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "", nil, err
 	}
-	endpoint := fmt.Sprintf("%s/%s:generateContent?key=%s", geminiAPIBase, model, a.apiKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	rawResp, err := ai.DoGeminiGenerateContent(ctx, a.callOptions(ctx, userID, threadID), model, bodyBytes)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("ai model %s failed: %w", model, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return "", nil, err
-	}
-	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", nil, fmt.Errorf("gemini model %s returned HTTP %d", model, resp.StatusCode)
-	}
+	respBytes := rawResp.Body
 
 	var parsed struct {
 		Candidates []struct {

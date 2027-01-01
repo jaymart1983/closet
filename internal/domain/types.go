@@ -3,6 +3,8 @@ package domain
 import (
 	"strings"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 )
 
 // Options configures optional Closet AI and build metadata settings.
@@ -14,9 +16,9 @@ type Options struct {
 	AffiliateWrapURL string
 }
 
-// AIEnabled reports whether Gemini API credentials are present.
+// AIEnabled reports whether an AI provider (agy bridge or Gemini API key) is configured.
 func (o Options) AIEnabled() bool {
-	return strings.TrimSpace(o.GeminiAPIKey) != ""
+	return ai.IsConfigured(o.GeminiAPIKey)
 }
 
 // ValidCategories enumerates allowed wardrobe item categories.
