@@ -36,7 +36,7 @@ func NewService(pool *pgxpool.Pool, cfg *config.Config, storage *Storage, opts O
 		Cfg:     cfg,
 		Storage: storage,
 		Opts:    opts,
-		AI:      NewAIClient(opts.GeminiAPIKey, opts.GeminiModel, opts.GeminiImageModel),
+		AI:      NewAIClientFromConfig(cfg, opts.GeminiAPIKey, opts.GeminiModel, opts.GeminiImageModel),
 		Weather: NewWeatherClient(),
 	}
 }
@@ -216,7 +216,7 @@ func (s *Service) CreateItemFromBytesWithMeta(ctx context.Context, userID string
 
 	if s.AI.Enabled() {
 		aiCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-		analysis, aiErr := s.AI.AnalyzeGarment(aiCtx, processed.OriginalBytes, processed.OriginalMIME)
+		analysis, aiErr := s.AI.AnalyzeGarment(aiCtx, userID, processed.OriginalBytes, processed.OriginalMIME)
 		cancel()
 		if aiErr == nil && analysis != nil {
 			title = analysis.Title
@@ -420,7 +420,7 @@ func (s *Service) ReanalyzeItem(ctx context.Context, userID, itemID string) (*Wa
 	if strings.HasSuffix(strings.ToLower(item.OriginalImagePath), ".png") {
 		mime = "image/png"
 	}
-	analysis, err := s.AI.AnalyzeGarment(ctx, origBytes, mime)
+	analysis, err := s.AI.AnalyzeGarment(ctx, userID, origBytes, mime)
 	if err != nil {
 		return nil, err
 	}
@@ -846,7 +846,7 @@ func (s *Service) SendStylistMessage(ctx context.Context, userID, threadID, prom
 	userMsg.SuggestedOutfits = []SuggestedOutfit{}
 
 	spaceStyleCtx := s.BuildSpaceContextForStylist(ctx, userID)
-	aiResp, usedModel, err := s.AI.StylistChat(ctx, model, prefs, weather, items, history, spaceStyleCtx, prompt)
+	aiResp, usedModel, err := s.AI.StylistChat(ctx, userID, thread.ID, model, prefs, weather, items, history, spaceStyleCtx, prompt)
 	if err != nil {
 		return thread, &userMsg, nil, err
 	}
@@ -997,7 +997,7 @@ func (s *Service) CreatePackingTrip(ctx context.Context, userID string, req Crea
 
 	travelEssentials := s.BuildTravelEssentialsForPacking(ctx, userID)
 	aiRes, usedModel, err := s.AI.GeneratePackingPlan(
-		ctx, req.Model, resolvedDest, req.StartDate, req.EndDate, days, occasion, forecast, items, travelEssentials, nil, prompt,
+		ctx, userID, "", req.Model, resolvedDest, req.StartDate, req.EndDate, days, occasion, forecast, items, travelEssentials, nil, prompt,
 	)
 	if err != nil {
 		return nil, err
@@ -1123,7 +1123,7 @@ func (s *Service) RefinePackingTrip(ctx context.Context, userID, tripID, message
 
 	travelEssentials := s.BuildTravelEssentialsForPacking(ctx, userID)
 	aiRes, usedModel, err := s.AI.GeneratePackingPlan(
-		ctx, model, cur.Destination, cur.StartDate, cur.EndDate, cur.DaysCount, cur.OccasionNotes,
+		ctx, userID, "packing:"+cur.ID, model, cur.Destination, cur.StartDate, cur.EndDate, cur.DaysCount, cur.OccasionNotes,
 		cur.WeatherForecast, items, travelEssentials, cur, message,
 	)
 	if err != nil {

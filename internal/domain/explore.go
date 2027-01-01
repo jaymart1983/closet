@@ -146,7 +146,7 @@ func (s *Service) DiscoverExplore(ctx context.Context, userID string, req Explor
 	closetJSON, _ := json.Marshal(closetCompact)
 
 	aiResp, usedModel, err := s.AI.ExploreShopWithGrounding(
-		ctx, req.Model, mode, req.Prompt, req.GarmentSlot, req.Budget,
+		ctx, userID, req.Model, mode, req.Prompt, req.GarmentSlot, req.Budget,
 		tilesText, string(closetJSON), inspoImages,
 	)
 	if err != nil {
@@ -206,7 +206,7 @@ func (s *Service) DiscoverExplore(ctx context.Context, userID string, req Explor
 			}
 
 			// 2. Fallback: generate a clean studio garment flat-lay preview card so Try-On ALWAYS works!
-			if len(imgBytes) == 0 && s.AI.Enabled() {
+			if len(imgBytes) == 0 && s.AI.ImageEnabled() {
 				gCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 				gen, gErr := s.AI.GenerateGarmentPreviewCard(gCtx, r.Title, r.Brand, r.Color, r.GarmentSlot)
 				cancel()
@@ -368,7 +368,7 @@ func (s *Service) EnsureExploreItemImage(ctx context.Context, userID string, rec
 			mime = m
 		}
 	}
-	if len(imgBytes) == 0 && s.AI.Enabled() {
+	if len(imgBytes) == 0 && s.AI.ImageEnabled() {
 		gen, err := s.AI.GenerateGarmentPreviewCard(ctx, rec.Title, rec.Brand, rec.Color, rec.GarmentSlot)
 		if err != nil {
 			return nil, "", err
