@@ -23,20 +23,57 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 	metaHandler := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, map[string]any{
-			"app_slug":                 s.Cfg.AppSlug,
-			"app_name":                 s.Cfg.AppName,
-			"public_origin":            s.Cfg.PublicOrigin,
-			"version":                  s.Opts.AppCommit,
-			"google_enabled":           authSvc.GoogleEnabled(),
-			"dev_login_enabled":        s.Cfg.DevLogin,
-			"ai_enabled":               s.Opts.AIEnabled(),
-			"ai_model":                 s.Opts.GeminiModel,
-			"image_model":              s.Opts.GeminiImageModel,
-			"google_photos_configured": s.Picker.Configured(),
+			"app_slug":          s.Cfg.AppSlug,
+			"app_name":          s.Cfg.AppName,
+			"public_origin":     s.Cfg.PublicOrigin,
+			"version":           s.Opts.AppCommit,
+			"google_enabled":    authSvc.GoogleEnabled(),
+			"dev_login_enabled": s.Cfg.DevLogin,
+			"ai_enabled":        s.Opts.AIEnabled(),
+			"ai_model":          s.Opts.GeminiModel,
+			"image_model":       s.Opts.GeminiImageModel,
 		})
 	}
 	mux.HandleFunc("GET /api/meta", metaHandler)
 	mux.HandleFunc("GET /api/capabilities", metaHandler)
+
+	// Personal Space Tiles
+	mux.Handle("GET /api/space/tiles", reqAuth(s.handleListSpaceTiles))
+	mux.Handle("POST /api/space/tiles", reqAuth(s.handleCreateSpaceTile))
+	mux.Handle("GET /api/space/tiles/{id}", reqAuth(s.handleGetSpaceTile))
+	mux.Handle("PATCH /api/space/tiles/{id}", reqAuth(s.handleUpdateSpaceTile))
+	mux.Handle("DELETE /api/space/tiles/{id}", reqAuth(s.handleDeleteSpaceTile))
+	mux.Handle("POST /api/space/tiles/{id}/photos", reqAuth(s.handleUploadSpaceTilePhoto))
+	mux.Handle("GET /api/space/photos/{tileID}/{filename}", reqAuth(s.handleServeSpacePhoto))
+
+	// Tile-Linked AI Routines
+	mux.Handle("GET /api/routines", reqAuth(s.handleListRoutines))
+	mux.Handle("POST /api/routines", reqAuth(s.handleCreateRoutine))
+	mux.Handle("GET /api/routines/{id}", reqAuth(s.handleGetRoutine))
+	mux.Handle("PATCH /api/routines/{id}", reqAuth(s.handleUpdateRoutine))
+	mux.Handle("DELETE /api/routines/{id}", reqAuth(s.handleDeleteRoutine))
+	mux.Handle("POST /api/routines/{id}/run", reqAuth(s.handleRunRoutine))
+	mux.Handle("GET /api/routines/{id}/runs", reqAuth(s.handleListRoutineRuns))
+
+	// Virtual Try-On Fitting Room
+	mux.Handle("GET /api/tryon/avatars", reqAuth(s.handleListTryOnAvatars))
+	mux.Handle("POST /api/tryon/avatars", reqAuth(s.handleUploadTryOnAvatar))
+	mux.Handle("PATCH /api/tryon/avatars/{id}", reqAuth(s.handleUpdateTryOnAvatar))
+	mux.Handle("DELETE /api/tryon/avatars/{id}", reqAuth(s.handleDeleteTryOnAvatar))
+	mux.Handle("POST /api/tryon/avatars/{id}/prepare", reqAuth(s.handlePrepareTryOnAvatar))
+	mux.Handle("GET /api/tryon/avatars/{id}/image/{variant}", reqAuth(s.handleServeTryOnAvatarImage))
+	mux.Handle("POST /api/tryon/render", reqAuth(s.handleRenderTryOn))
+	mux.Handle("GET /api/tryon/sessions", reqAuth(s.handleListTryOnSessions))
+	mux.Handle("PATCH /api/tryon/sessions/{id}", reqAuth(s.handleUpdateTryOnSession))
+	mux.Handle("DELETE /api/tryon/sessions/{id}", reqAuth(s.handleDeleteTryOnSession))
+	mux.Handle("GET /api/tryon/sessions/{id}/image", reqAuth(s.handleServeTryOnSessionImage))
+
+	// AI Style Explore & Smart Shopper
+	mux.Handle("POST /api/explore/discover", reqAuth(s.handleExploreDiscover))
+	mux.Handle("GET /api/explore/recommendations", reqAuth(s.handleListExploreRecs))
+	mux.Handle("PATCH /api/explore/recommendations/{id}", reqAuth(s.handleToggleExploreWishlist))
+	mux.Handle("DELETE /api/explore/recommendations/{id}", reqAuth(s.handleDeleteExploreRec))
+	mux.Handle("GET /api/explore/recommendations/{id}/image", reqAuth(s.handleServeExploreImage))
 
 	// Wardrobe items & images
 	mux.Handle("GET /api/items", reqAuth(s.handleListItems))
@@ -73,19 +110,11 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, authSvc *auth.Service) {
 	mux.Handle("POST /api/packing/trips/{id}/chat", reqAuth(s.handleRefinePackingTrip))
 	mux.Handle("DELETE /api/packing/trips/{id}", reqAuth(s.handleDeletePackingTrip))
 
-	// Ingest Path 1: Google Photos Picker API
-	mux.Handle("GET /api/import/google-photos/status", reqAuth(s.handleGooglePhotosStatus))
-	mux.Handle("GET /api/import/google-photos/oauth/start", reqAuth(s.handleGooglePhotosOAuthStart))
-	mux.Handle("GET /api/import/google-photos/oauth/callback", reqAuth(s.handleGooglePhotosOAuthCallback))
-	mux.Handle("POST /api/import/google-photos/session", reqAuth(s.handleCreatePickerSession))
-	mux.Handle("GET /api/import/google-photos/session/{id}", reqAuth(s.handleGetPickerSession))
-	mux.Handle("POST /api/import/google-photos/session/{id}/import", reqAuth(s.handleImportPickerSession))
-
-	// Ingest Path 2: Public Shared Album URL Importer
+	// Ingest Path 1: Zero-Auth Public Google Photos Shared Album URL Importer
 	mux.Handle("POST /api/import/shared-album/preview", reqAuth(s.handleSharedAlbumPreview))
 	mux.Handle("POST /api/import/shared-album/import", reqAuth(s.handleSharedAlbumImport))
 
-	// Ingest Path 3: Server fallback for PWA Web Share Target POST /share
+	// Ingest Path 2: Server fallback for PWA Web Share Target POST /share
 	mux.HandleFunc("POST /share", s.handleShareTargetFallback(authSvc))
 }
 
@@ -108,6 +137,7 @@ func (s *Service) handleListItems(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	items, err := s.ListItems(r.Context(), uid, ItemFilter{
 		Category:       strings.TrimSpace(q.Get("category")),
+		GarmentSlot:    strings.TrimSpace(q.Get("garment_slot")),
 		Search:         strings.TrimSpace(q.Get("q")),
 		FavoriteOnly:   q.Get("favorite") == "true" || q.Get("favorite") == "1",
 		ExcludeLaundry: q.Get("exclude_laundry") == "true" || q.Get("exclude_laundry") == "1",
@@ -684,127 +714,690 @@ func (s *Service) handleDeletePackingTrip(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-// --- Ingest Handlers: Google Photos Picker, Shared Album, Share Target ---
+// --- Personal Space Tiles Handlers ---
 
-func (s *Service) handleGooglePhotosStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleListSpaceTiles(w http.ResponseWriter, r *http.Request) {
 	uid, ok := currentUserID(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"configured":   s.Picker.Configured(),
-		"connected":    s.Picker.HasActiveToken(uid),
-		"redirect_uri": s.Picker.RedirectURI(),
-	})
-}
-
-func (s *Service) handleGooglePhotosOAuthStart(w http.ResponseWriter, r *http.Request) {
-	uid, ok := currentUserID(r)
-	if !ok {
-		http.Redirect(w, r, "/import?gphotos_error=sign_in_required", http.StatusSeeOther)
-		return
-	}
-	authURL, err := s.Picker.BuildAuthURL(uid)
+	tiles, err := s.ListSpaceTiles(r.Context(), uid)
 	if err != nil {
-		http.Redirect(w, r, "/import?gphotos_error="+err.Error(), http.StatusSeeOther)
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	http.Redirect(w, r, authURL, http.StatusFound)
+	writeJSON(w, http.StatusOK, map[string]any{"tiles": tiles})
 }
 
-func (s *Service) handleGooglePhotosOAuthCallback(w http.ResponseWriter, r *http.Request) {
-	uid, ok := currentUserID(r)
-	if !ok {
-		http.Redirect(w, r, "/import?gphotos_error=sign_in_required", http.StatusSeeOther)
-		return
-	}
-	if errCode := r.URL.Query().Get("error"); errCode != "" {
-		http.Redirect(w, r, "/import?gphotos_error="+errCode, http.StatusSeeOther)
-		return
-	}
-	state := r.URL.Query().Get("state")
-	code := r.URL.Query().Get("code")
-	if err := s.Picker.CompleteOAuth(r.Context(), uid, state, code); err != nil {
-		http.Redirect(w, r, "/import?gphotos_error=connect_failed", http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/import?gphotos=connected", http.StatusSeeOther)
-}
-
-func (s *Service) handleCreatePickerSession(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleGetSpaceTile(w http.ResponseWriter, r *http.Request) {
 	uid, ok := currentUserID(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	sess, err := s.Picker.CreateSession(r.Context(), uid)
+	tile, err := s.GetSpaceTile(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "tile not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tile": tile})
+}
+
+func (s *Service) handleCreateSpaceTile(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var in SpaceTileInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	tile, err := s.CreateSpaceTile(r.Context(), uid, in)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"tile": tile})
+}
+
+func (s *Service) handleUpdateSpaceTile(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var in SpaceTileInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	tile, err := s.UpdateSpaceTile(r.Context(), uid, r.PathValue("id"), in)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "tile not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tile": tile})
+}
+
+func (s *Service) handleDeleteSpaceTile(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	err := s.DeleteSpaceTile(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "tile not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handleUploadSpaceTilePhoto(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 30<<20)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid multipart upload")
+		return
+	}
+	files := r.MultipartForm.File["photo"]
+	if len(files) == 0 {
+		files = r.MultipartForm.File["photos"]
+	}
+	if len(files) == 0 {
+		files = r.MultipartForm.File["file"]
+	}
+	if len(files) == 0 {
+		writeErr(w, http.StatusBadRequest, "no photo file provided")
+		return
+	}
+	caption := strings.TrimSpace(r.FormValue("title"))
+	tileID := r.PathValue("id")
+
+	var updatedTile *SpaceTile
+	var lastBlock *SpaceBlock
+	for _, fh := range files {
+		f, err := fh.Open()
+		if err != nil {
+			continue
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxItemUploadBytes))
+		_ = f.Close()
+		if err != nil {
+			continue
+		}
+		t, blk, err := s.UploadSpaceTilePhoto(r.Context(), uid, tileID, caption, fh.Filename, raw)
+		if errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "tile not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		updatedTile = t
+		lastBlock = blk
+	}
+	if updatedTile == nil {
+		writeErr(w, http.StatusBadRequest, "failed to upload photo")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"tile": updatedTile, "block": lastBlock})
+}
+
+func (s *Service) handleServeSpacePhoto(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	data, etag, err := s.ReadSpaceTilePhoto(r.Context(), uid, r.PathValue("tileID"), r.PathValue("filename"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	serveCachedBinary(w, r, data, etag)
+}
+
+// --- AI Routines Handlers ---
+
+func (s *Service) handleListRoutines(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	routines, err := s.ListRoutines(r.Context(), uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routines": routines})
+}
+
+func (s *Service) handleGetRoutine(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	rt, err := s.GetRoutine(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "routine not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routine": rt})
+}
+
+func (s *Service) handleCreateRoutine(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var in RoutineInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	rt, err := s.CreateRoutine(r.Context(), uid, in)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"routine": rt})
+}
+
+func (s *Service) handleUpdateRoutine(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var in RoutineInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	rt, err := s.UpdateRoutine(r.Context(), uid, r.PathValue("id"), in)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "routine not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routine": rt})
+}
+
+func (s *Service) handleDeleteRoutine(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	err := s.DeleteRoutine(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "routine not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handleRunRoutine(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	rt, runRec, err := s.RunRoutine(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "routine not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"routine": rt, "run": runRec})
+}
+
+func (s *Service) handleListRoutineRuns(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	runs, err := s.ListRoutineRuns(r.Context(), uid, r.PathValue("id"), 20)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// --- Virtual Try-On Fitting Room Handlers ---
+
+func (s *Service) handleListTryOnAvatars(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	avatars, err := s.ListTryOnAvatars(r.Context(), uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"avatars": avatars})
+}
+
+func (s *Service) handleUploadTryOnAvatar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 30<<20)
+	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid multipart upload")
+		return
+	}
+	files := r.MultipartForm.File["photo"]
+	if len(files) == 0 {
+		files = r.MultipartForm.File["file"]
+	}
+	if len(files) == 0 {
+		writeErr(w, http.StatusBadRequest, "no full-body photo provided")
+		return
+	}
+	f, err := files[0].Open()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "could not read uploaded file")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxItemUploadBytes))
+	_ = f.Close()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "failed to read image bytes")
+		return
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	avatar, err := s.CreateTryOnAvatar(r.Context(), uid, label, raw)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"avatar": avatar})
+}
+
+func (s *Service) handleUpdateTryOnAvatar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		Label         *string `json:"label"`
+		ActiveVariant *string `json:"active_variant"`
+		IsDefault     *bool   `json:"is_default"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	avatar, err := s.UpdateTryOnAvatar(r.Context(), uid, r.PathValue("id"), req.Label, req.ActiveVariant, req.IsDefault)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "avatar not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"avatar": avatar})
+}
+
+func (s *Service) handleDeleteTryOnAvatar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	err := s.DeleteTryOnAvatar(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "avatar not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handlePrepareTryOnAvatar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !s.AI.Enabled() {
+		writeErr(w, http.StatusServiceUnavailable, "Fitting Room model preparation requires GEMINI_API_KEY")
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"` // "full" | "lighting_only"
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+
+	avatar, err := s.PrepareTryOnAvatar(r.Context(), uid, r.PathValue("id"), req.Mode)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "avatar not found")
+		return
+	}
+	if errors.Is(err, ErrSafetyFiltered) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"code":   "safety_filtered",
+			"detail": "Gemini's image safety filter paused on this photo. For the cleanest results, try uploading a full-body photo in fitted neutral athleisure (like a tank top & bike shorts/leggings) — or click 'Lighting & Backdrop Only' mode!",
+		})
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Model prep could not finish: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"avatar": avatar})
+}
+
+func (s *Service) handleServeTryOnAvatarImage(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	avatar, err := s.GetTryOnAvatar(r.Context(), uid, r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var relPath string
+	switch r.PathValue("variant") {
+	case "prepared":
+		relPath = avatar.PreparedImagePath
+	case "original":
+		relPath = avatar.OriginalImagePath
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if relPath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, etag, err := s.Storage.ReadFile(relPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	serveCachedBinary(w, r, data, etag)
+}
+
+func (s *Service) handleRenderTryOn(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !s.AI.Enabled() {
+		writeErr(w, http.StatusServiceUnavailable, "Virtual Try-On requires GEMINI_API_KEY")
+		return
+	}
+	var req RenderTryOnRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	sess, err := s.RenderTryOn(r.Context(), uid, req)
+	if errors.Is(err, ErrSafetyFiltered) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"code":   "safety_filtered",
+			"detail": "Gemini's image safety filter declined this specific try-on combination. Try selecting outerwear/tops/bottoms together or using a fitted neutral athleisure avatar photo.",
+		})
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Virtual Try-On failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess})
+}
+
+func (s *Service) handleListTryOnSessions(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	sessions, err := s.ListTryOnSessions(r.Context(), uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (s *Service) handleUpdateTryOnSession(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		Name     *string `json:"name"`
+		Notes    *string `json:"notes"`
+		Favorite *bool   `json:"favorite"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	sess, err := s.UpdateTryOnSession(r.Context(), uid, r.PathValue("id"), req.Name, req.Notes, req.Favorite)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "try-on session not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
 }
 
-func (s *Service) handleGetPickerSession(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleDeleteTryOnSession(w http.ResponseWriter, r *http.Request) {
 	uid, ok := currentUserID(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	sess, items, err := s.Picker.GetSession(r.Context(), uid, r.PathValue("id"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	err := s.DeleteTryOnSession(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "try-on session not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"session": sess,
-		"items":   items,
-	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
-func (s *Service) handleImportPickerSession(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleServeTryOnSessionImage(w http.ResponseWriter, r *http.Request) {
 	uid, ok := currentUserID(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	tok, okTok := s.Picker.getToken(uid)
-	if !okTok {
-		writeErr(w, http.StatusUnauthorized, "Google Photos session expired; please reconnect")
+	sess, err := s.GetTryOnSession(r.Context(), uid, r.PathValue("id"))
+	if err != nil || sess.ResultImagePath == "" {
+		http.NotFound(w, r)
 		return
 	}
-	var req struct {
-		Items []PickerMediaItem `json:"items"`
+	data, etag, err := s.Storage.ReadFile(sess.ResultImagePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+	serveCachedBinary(w, r, data, etag)
+}
+
+// --- AI Style Explore & Smart Shopper Handlers ---
+
+func (s *Service) handleExploreDiscover(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !s.AI.Enabled() {
+		writeErr(w, http.StatusServiceUnavailable, "AI Style Explore requires GEMINI_API_KEY")
+		return
+	}
+	var req ExploreDiscoverRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON payload")
 		return
 	}
-	if len(req.Items) == 0 {
-		writeErr(w, http.StatusBadRequest, "no photos selected")
+	profile, recs, model, err := s.DiscoverExplore(r.Context(), uid, req)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "Style Explore failed: "+err.Error())
 		return
 	}
-	created := make([]WardrobeItem, 0, len(req.Items))
-	errs := make([]string, 0)
-	for _, pi := range req.Items {
-		if len(created) >= 24 {
-			break
-		}
-		raw, err := DownloadGooglePhoto(r.Context(), pi.BaseURL+"=d", tok)
-		if err != nil {
-			errs = append(errs, pi.ID+": "+err.Error())
-			continue
-		}
-		it, err := s.CreateItemFromBytes(r.Context(), uid, raw, "google_photos", pi.ID, pi.Filename)
-		if err != nil {
-			errs = append(errs, pi.ID+": "+err.Error())
-			continue
-		}
-		created = append(created, *it)
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"items": created, "errors": errs})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"style_profile":   profile,
+		"recommendations": recs,
+		"model":           model,
+	})
 }
+
+func (s *Service) handleListExploreRecs(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	wishlistOnly := r.URL.Query().Get("wishlist") == "true" || r.URL.Query().Get("wishlist") == "1"
+	recs, err := s.ListExploreRecommendations(r.Context(), uid, wishlistOnly, 80)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recommendations": recs})
+}
+
+func (s *Service) handleToggleExploreWishlist(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req struct {
+		SavedWishlist *bool `json:"saved_wishlist"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	rec, err := s.ToggleExploreWishlist(r.Context(), uid, r.PathValue("id"), req.SavedWishlist)
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "recommendation not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recommendation": rec})
+}
+
+func (s *Service) handleDeleteExploreRec(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	err := s.DeleteExploreRecommendation(r.Context(), uid, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "recommendation not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Service) handleServeExploreImage(w http.ResponseWriter, r *http.Request) {
+	uid, ok := currentUserID(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	rec, err := s.GetExploreRecommendation(r.Context(), uid, r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if rec.CachedImagePath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, etag, err := s.Storage.ReadFile(rec.CachedImagePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	serveCachedBinary(w, r, data, etag)
+}
+
+func serveCachedBinary(w http.ResponseWriter, r *http.Request, data []byte, etag string) {
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	if r.Header.Get("If-None-Match") == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", http.DetectContentType(data))
+	_, _ = w.Write(data)
+}
+
+// --- Ingest Handlers: Zero-Auth Shared Album & Share Target ---
 
 func (s *Service) handleSharedAlbumPreview(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -845,12 +1438,12 @@ func (s *Service) handleSharedAlbumImport(w http.ResponseWriter, r *http.Request
 		if len(created) >= 24 {
 			break
 		}
-		raw, err := DownloadGooglePhoto(r.Context(), rawURL, "")
+		raw, err := DownloadGooglePhoto(r.Context(), rawURL, 1600)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
-		it, err := s.CreateItemFromBytes(r.Context(), uid, raw, "shared_album", rawURL, "")
+		it, err := s.CreateItemFromBytes(r.Context(), uid, raw, "shared_album", StablePhotoKey(rawURL), "")
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue

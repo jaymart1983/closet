@@ -18,15 +18,15 @@ import (
 // ErrNotFound is returned when a requested domain record does not exist or belongs to another user.
 var ErrNotFound = errors.New("not found")
 
-// Service orchestrates Closet's PostgreSQL persistence, image processing, Gemini AI, weather, and ingest flows.
+// Service orchestrates Closet's PostgreSQL persistence, image processing, Gemini AI, weather, routines, try-on, explore, and ingest flows.
 type Service struct {
-	DB      *pgxpool.Pool
-	Cfg     *config.Config
-	Storage *Storage
-	Opts    Options
-	AI      *AIClient
-	Weather *WeatherClient
-	Picker  *PhotosPickerManager
+	DB       *pgxpool.Pool
+	Cfg      *config.Config
+	Storage  *Storage
+	Opts     Options
+	AI       *AIClient
+	Weather  *WeatherClient
+	cancelBg context.CancelFunc
 }
 
 // NewService creates a Closet domain Service.
@@ -38,18 +38,22 @@ func NewService(pool *pgxpool.Pool, cfg *config.Config, storage *Storage, opts O
 		Opts:    opts,
 		AI:      NewAIClient(opts.GeminiAPIKey, opts.GeminiModel, opts.GeminiImageModel),
 		Weather: NewWeatherClient(),
-		Picker:  NewPhotosPickerManager(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.PublicOrigin),
 	}
 }
 
 // Close releases any background resources.
-func (s *Service) Close() {}
+func (s *Service) Close() {
+	if s.cancelBg != nil {
+		s.cancelBg()
+	}
+}
 
 // --- Wardrobe Items ---
 
 // ItemFilter filters wardrobe queries.
 type ItemFilter struct {
 	Category       string
+	GarmentSlot    string
 	Search         string
 	FavoriteOnly   bool
 	IncludeLaundry bool
@@ -57,6 +61,11 @@ type ItemFilter struct {
 	IncludeArchive bool
 	Limit          int
 }
+
+const wardrobeItemCols = `id, user_id, title, category, garment_slot, subcategory, colors, pattern, fabric_weight, formality,
+		       seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
+		       active_image_variant, source_type, source_ref, source_tile_id, source_album_url, source_image_hash,
+		       in_laundry, wear_count, last_worn_at, favorite, archived, created_at, updated_at`
 
 // ListItems returns wardrobe items belonging to userID.
 func (s *Service) ListItems(ctx context.Context, userID string, f ItemFilter) ([]WardrobeItem, error) {
@@ -79,6 +88,11 @@ func (s *Service) ListItems(ctx context.Context, userID string, f ItemFilter) ([
 		args = append(args, f.Category)
 		argN++
 	}
+	if f.GarmentSlot != "" && f.GarmentSlot != "all" {
+		conds = append(conds, fmt.Sprintf("garment_slot = $%d", argN))
+		args = append(args, f.GarmentSlot)
+		argN++
+	}
 	if f.FavoriteOnly {
 		conds = append(conds, "favorite = TRUE")
 	}
@@ -88,23 +102,20 @@ func (s *Service) ListItems(ctx context.Context, userID string, f ItemFilter) ([
 	if q := strings.TrimSpace(f.Search); q != "" {
 		like := "%" + strings.ToLower(q) + "%"
 		conds = append(conds, fmt.Sprintf(
-			"(LOWER(title) LIKE $%d OR LOWER(subcategory) LIKE $%d OR LOWER(pattern) LIKE $%d OR LOWER(notes) LIKE $%d OR LOWER(colors::text) LIKE $%d OR LOWER(tags::text) LIKE $%d)",
-			argN, argN, argN, argN, argN, argN,
+			"(LOWER(title) LIKE $%d OR LOWER(subcategory) LIKE $%d OR LOWER(garment_slot) LIKE $%d OR LOWER(pattern) LIKE $%d OR LOWER(notes) LIKE $%d OR LOWER(colors::text) LIKE $%d OR LOWER(tags::text) LIKE $%d)",
+			argN, argN, argN, argN, argN, argN, argN,
 		))
 		args = append(args, like)
 		argN++
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
-		       seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-		       active_image_variant, source_type, source_ref, in_laundry, wear_count, last_worn_at,
-		       favorite, archived, created_at, updated_at
+		SELECT %s
 		FROM core.wardrobe_items
 		WHERE %s
 		ORDER BY favorite DESC, created_at DESC
 		LIMIT $%d
-	`, strings.Join(conds, " AND "), argN)
+	`, wardrobeItemCols, strings.Join(conds, " AND "), argN)
 	args = append(args, f.Limit)
 
 	rows, err := s.DB.Query(ctx, query, args...)
@@ -127,10 +138,7 @@ func (s *Service) ListItems(ctx context.Context, userID string, f ItemFilter) ([
 // GetItem fetches a single wardrobe item owned by userID.
 func (s *Service) GetItem(ctx context.Context, userID, itemID string) (*WardrobeItem, error) {
 	row := s.DB.QueryRow(ctx, `
-		SELECT id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
-		       seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-		       active_image_variant, source_type, source_ref, in_laundry, wear_count, last_worn_at,
-		       favorite, archived, created_at, updated_at
+		SELECT `+wardrobeItemCols+`
 		FROM core.wardrobe_items
 		WHERE id = $1 AND user_id = $2
 	`, itemID, userID)
@@ -144,12 +152,37 @@ func (s *Service) GetItem(ctx context.Context, userID, itemID string) (*Wardrobe
 	return &it, nil
 }
 
+// ItemCreateMeta holds provenance metadata when creating a wardrobe item from raw image bytes.
+type ItemCreateMeta struct {
+	SourceType      string
+	SourceRef       string
+	FallbackTitle   string
+	SourceTileID    *string
+	SourceAlbumURL  string
+	SourceImageHash string
+}
+
 // CreateItemFromBytes processes raw image bytes -> saves original + instant cutout ->
 // runs Gemini Vision auto-tagging -> inserts into core.wardrobe_items.
 func (s *Service) CreateItemFromBytes(ctx context.Context, userID string, rawBytes []byte, sourceType, sourceRef, fallbackTitle string) (*WardrobeItem, error) {
+	return s.CreateItemFromBytesWithMeta(ctx, userID, rawBytes, ItemCreateMeta{
+		SourceType:    sourceType,
+		SourceRef:     sourceRef,
+		FallbackTitle: fallbackTitle,
+	})
+}
+
+// CreateItemFromBytesWithMeta creates a wardrobe item with full provenance tracking for Personal Space & AI Routines.
+func (s *Service) CreateItemFromBytesWithMeta(ctx context.Context, userID string, rawBytes []byte, meta ItemCreateMeta) (*WardrobeItem, error) {
+	sourceType := meta.SourceType
 	if !ValidSourceTypes[sourceType] {
 		sourceType = "upload"
 	}
+	imageHash := strings.TrimSpace(meta.SourceImageHash)
+	if imageHash == "" {
+		imageHash = ComputeContentHash(rawBytes)
+	}
+
 	processed, err := ProcessUploadedGarment(rawBytes)
 	if err != nil {
 		return nil, err
@@ -166,11 +199,12 @@ func (s *Service) CreateItemFromBytes(ctx context.Context, userID string, rawByt
 	}
 
 	// Default metadata (refined by Gemini Vision if enabled)
-	title := strings.TrimSpace(fallbackTitle)
+	title := strings.TrimSpace(meta.FallbackTitle)
 	if title == "" {
 		title = "New Wardrobe Piece"
 	}
 	category := "other"
+	garmentSlot := NormalizeGarmentSlot("", category, "", title)
 	subcategory := ""
 	colors := []string{"neutral"}
 	pattern := "solid"
@@ -187,6 +221,7 @@ func (s *Service) CreateItemFromBytes(ctx context.Context, userID string, rawByt
 		if aiErr == nil && analysis != nil {
 			title = analysis.Title
 			category = analysis.Category
+			garmentSlot = analysis.GarmentSlot
 			subcategory = analysis.Subcategory
 			colors = analysis.Colors
 			pattern = analysis.Pattern
@@ -206,20 +241,17 @@ func (s *Service) CreateItemFromBytes(ctx context.Context, userID string, rawByt
 
 	row := s.DB.QueryRow(ctx, `
 		INSERT INTO core.wardrobe_items (
-			id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
+			id, user_id, title, category, garment_slot, subcategory, colors, pattern, fabric_weight, formality,
 			seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-			active_image_variant, source_type, source_ref
+			active_image_variant, source_type, source_ref, source_tile_id, source_album_url, source_image_hash
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9,
-			$10, $11, $12, $13, $14, '',
-			'cutout', $15, $16
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+			$11, $12, $13, $14, $15, '',
+			'cutout', $16, $17, $18, $19, $20
 		)
-		RETURNING id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
-		          seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-		          active_image_variant, source_type, source_ref, in_laundry, wear_count, last_worn_at,
-		          favorite, archived, created_at, updated_at
-	`, itemID, userID, title, category, subcategory, colorsJSON, pattern, fabricWeight, formality,
-		seasonsJSON, tagsJSON, notes, origRel, cutoutRel, sourceType, sourceRef)
+		RETURNING `+wardrobeItemCols,
+		itemID, userID, title, category, garmentSlot, subcategory, colorsJSON, pattern, fabricWeight, formality,
+		seasonsJSON, tagsJSON, notes, origRel, cutoutRel, sourceType, meta.SourceRef, meta.SourceTileID, meta.SourceAlbumURL, imageHash)
 
 	it, err := scanWardrobeItem(row)
 	if err != nil {
@@ -233,6 +265,7 @@ func (s *Service) CreateItemFromBytes(ctx context.Context, userID string, rawByt
 type ItemPatch struct {
 	Title              *string   `json:"title"`
 	Category           *string   `json:"category"`
+	GarmentSlot        *string   `json:"garment_slot"`
 	Subcategory        *string   `json:"subcategory"`
 	Colors             *[]string `json:"colors"`
 	Pattern            *string   `json:"pattern"`
@@ -263,6 +296,11 @@ func (s *Service) UpdateItem(ctx context.Context, userID, itemID string, p ItemP
 	}
 	if p.Subcategory != nil {
 		cur.Subcategory = strings.TrimSpace(*p.Subcategory)
+	}
+	if p.GarmentSlot != nil && ValidGarmentSlots[strings.ToLower(strings.TrimSpace(*p.GarmentSlot))] {
+		cur.GarmentSlot = strings.ToLower(strings.TrimSpace(*p.GarmentSlot))
+	} else if p.Category != nil || p.Subcategory != nil {
+		cur.GarmentSlot = NormalizeGarmentSlot(cur.GarmentSlot, cur.Category, cur.Subcategory, cur.Title)
 	}
 	if p.Colors != nil {
 		cur.Colors = cleanStringSlice(*p.Colors, 8)
@@ -309,16 +347,13 @@ func (s *Service) UpdateItem(ctx context.Context, userID, itemID string, p ItemP
 
 	row := s.DB.QueryRow(ctx, `
 		UPDATE core.wardrobe_items
-		SET title = $3, category = $4, subcategory = $5, colors = $6, pattern = $7,
-		    fabric_weight = $8, formality = $9, seasons = $10, tags = $11, notes = $12,
-		    active_image_variant = $13, in_laundry = $14, wear_count = $15, last_worn_at = $16,
-		    favorite = $17, archived = $18, updated_at = now()
+		SET title = $3, category = $4, garment_slot = $5, subcategory = $6, colors = $7, pattern = $8,
+		    fabric_weight = $9, formality = $10, seasons = $11, tags = $12, notes = $13,
+		    active_image_variant = $14, in_laundry = $15, wear_count = $16, last_worn_at = $17,
+		    favorite = $18, archived = $19, updated_at = now()
 		WHERE id = $1 AND user_id = $2
-		RETURNING id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
-		          seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-		          active_image_variant, source_type, source_ref, in_laundry, wear_count, last_worn_at,
-		          favorite, archived, created_at, updated_at
-	`, itemID, userID, cur.Title, cur.Category, cur.Subcategory, colorsJSON, cur.Pattern,
+		RETURNING `+wardrobeItemCols,
+		itemID, userID, cur.Title, cur.Category, cur.GarmentSlot, cur.Subcategory, colorsJSON, cur.Pattern,
 		cur.FabricWeight, cur.Formality, seasonsJSON, tagsJSON, cur.Notes,
 		cur.ActiveImageVariant, cur.InLaundry, cur.WearCount, cur.LastWornAt,
 		cur.Favorite, cur.Archived)
@@ -363,11 +398,7 @@ func (s *Service) StudioPolishItem(ctx context.Context, userID, itemID string) (
 		UPDATE core.wardrobe_items
 		SET polished_image_path = $3, active_image_variant = 'polished', updated_at = now()
 		WHERE id = $1 AND user_id = $2
-		RETURNING id, user_id, title, category, subcategory, colors, pattern, fabric_weight, formality,
-		          seasons, tags, notes, original_image_path, cutout_image_path, polished_image_path,
-		          active_image_variant, source_type, source_ref, in_laundry, wear_count, last_worn_at,
-		          favorite, archived, created_at, updated_at
-	`, itemID, userID, polishedRel)
+		RETURNING `+wardrobeItemCols, itemID, userID, polishedRel)
 	updated, err := scanWardrobeItem(row)
 	if err != nil {
 		return nil, err
@@ -396,6 +427,7 @@ func (s *Service) ReanalyzeItem(ctx context.Context, userID, itemID string) (*Wa
 	return s.UpdateItem(ctx, userID, itemID, ItemPatch{
 		Title:        &analysis.Title,
 		Category:     &analysis.Category,
+		GarmentSlot:  &analysis.GarmentSlot,
 		Subcategory:  &analysis.Subcategory,
 		Colors:       &analysis.Colors,
 		Pattern:      &analysis.Pattern,
@@ -813,7 +845,8 @@ func (s *Service) SendStylistMessage(ctx context.Context, userID, threadID, prom
 	}
 	userMsg.SuggestedOutfits = []SuggestedOutfit{}
 
-	aiResp, usedModel, err := s.AI.StylistChat(ctx, model, prefs, weather, items, history, prompt)
+	spaceStyleCtx := s.BuildSpaceContextForStylist(ctx, userID)
+	aiResp, usedModel, err := s.AI.StylistChat(ctx, model, prefs, weather, items, history, spaceStyleCtx, prompt)
 	if err != nil {
 		return thread, &userMsg, nil, err
 	}
@@ -962,8 +995,9 @@ func (s *Service) CreatePackingTrip(ctx context.Context, userID string, req Crea
 		return nil, err
 	}
 
+	travelEssentials := s.BuildTravelEssentialsForPacking(ctx, userID)
 	aiRes, usedModel, err := s.AI.GeneratePackingPlan(
-		ctx, req.Model, resolvedDest, req.StartDate, req.EndDate, days, occasion, forecast, items, nil, prompt,
+		ctx, req.Model, resolvedDest, req.StartDate, req.EndDate, days, occasion, forecast, items, travelEssentials, nil, prompt,
 	)
 	if err != nil {
 		return nil, err
@@ -1087,9 +1121,10 @@ func (s *Service) RefinePackingTrip(ctx context.Context, userID, tripID, message
 		return nil, err
 	}
 
+	travelEssentials := s.BuildTravelEssentialsForPacking(ctx, userID)
 	aiRes, usedModel, err := s.AI.GeneratePackingPlan(
 		ctx, model, cur.Destination, cur.StartDate, cur.EndDate, cur.DaysCount, cur.OccasionNotes,
-		cur.WeatherForecast, items, cur, message,
+		cur.WeatherForecast, items, travelEssentials, cur, message,
 	)
 	if err != nil {
 		return nil, err
@@ -1149,11 +1184,12 @@ func scanWardrobeItem(r rowScanner) (WardrobeItem, error) {
 	var it WardrobeItem
 	var colorsRaw, seasonsRaw, tagsRaw []byte
 	err := r.Scan(
-		&it.ID, &it.UserID, &it.Title, &it.Category, &it.Subcategory,
+		&it.ID, &it.UserID, &it.Title, &it.Category, &it.GarmentSlot, &it.Subcategory,
 		&colorsRaw, &it.Pattern, &it.FabricWeight, &it.Formality,
 		&seasonsRaw, &tagsRaw, &it.Notes,
 		&it.OriginalImagePath, &it.CutoutImagePath, &it.PolishedImagePath,
 		&it.ActiveImageVariant, &it.SourceType, &it.SourceRef,
+		&it.SourceTileID, &it.SourceAlbumURL, &it.SourceImageHash,
 		&it.InLaundry, &it.WearCount, &it.LastWornAt,
 		&it.Favorite, &it.Archived, &it.CreatedAt, &it.UpdatedAt,
 	)
@@ -1171,6 +1207,9 @@ func scanWardrobeItem(r rowScanner) (WardrobeItem, error) {
 	}
 	if it.Tags == nil {
 		it.Tags = []string{}
+	}
+	if !ValidGarmentSlots[it.GarmentSlot] {
+		it.GarmentSlot = NormalizeGarmentSlot(it.GarmentSlot, it.Category, it.Subcategory, it.Title)
 	}
 	it.PopulateImageURLs()
 	return it, nil

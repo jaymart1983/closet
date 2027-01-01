@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// Storage manages wardrobe item images safely rooted under CLOSET_DATA_DIR.
+// Storage manages wardrobe, personal space, try-on, and explore images safely rooted under CLOSET_DATA_DIR.
 type Storage struct {
 	root string
 }
@@ -42,33 +42,44 @@ func sanitizeSegment(seg string) (string, error) {
 
 // SaveItemFile writes bytes under <root>/<userID>/<itemID>/<filename> and returns the relative path.
 func (s *Storage) SaveItemFile(userID, itemID, filename string, data []byte) (string, error) {
-	uSeg, err := sanitizeSegment(userID)
-	if err != nil {
-		return "", err
+	return s.saveSegments([]string{userID, itemID, filename}, data)
+}
+
+// SaveScopedFile writes bytes under <root>/<userID>/<namespace>/<entityID>/<filename>
+// (or <root>/<userID>/<namespace>/<filename> if entityID is empty) and returns the relative path.
+func (s *Storage) SaveScopedFile(userID, namespace, entityID, filename string, data []byte) (string, error) {
+	segs := []string{userID, namespace}
+	if strings.TrimSpace(entityID) != "" {
+		segs = append(segs, entityID)
 	}
-	iSeg, err := sanitizeSegment(itemID)
-	if err != nil {
-		return "", err
+	segs = append(segs, filename)
+	return s.saveSegments(segs, data)
+}
+
+func (s *Storage) saveSegments(rawSegs []string, data []byte) (string, error) {
+	clean := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		c, err := sanitizeSegment(seg)
+		if err != nil {
+			return "", err
+		}
+		clean = append(clean, c)
 	}
-	fSeg, err := sanitizeSegment(filename)
-	if err != nil {
-		return "", err
-	}
-	rel := filepath.Join(uSeg, iSeg, fSeg)
+	rel := filepath.Join(clean...)
 	full, err := s.Resolve(rel)
 	if err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return "", fmt.Errorf("mkdir item dir: %w", err)
+		return "", fmt.Errorf("mkdir storage dir: %w", err)
 	}
 	tmp := full + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o640); err != nil {
-		return "", fmt.Errorf("write item file: %w", err)
+		return "", fmt.Errorf("write storage file: %w", err)
 	}
 	if err := os.Rename(tmp, full); err != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("commit item file: %w", err)
+		return "", fmt.Errorf("commit storage file: %w", err)
 	}
 	return filepath.ToSlash(rel), nil
 }
@@ -102,6 +113,21 @@ func (s *Storage) ReadFile(relPath string) ([]byte, string, error) {
 	return data, etag, nil
 }
 
+// DeleteFile removes a single stored file by relative path.
+func (s *Storage) DeleteFile(relPath string) error {
+	if strings.TrimSpace(relPath) == "" {
+		return nil
+	}
+	full, err := s.Resolve(relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 // DeleteItemDir removes all stored images for a user's wardrobe item.
 func (s *Storage) DeleteItemDir(userID, itemID string) error {
 	uSeg, err := sanitizeSegment(userID)
@@ -113,6 +139,27 @@ func (s *Storage) DeleteItemDir(userID, itemID string) error {
 		return err
 	}
 	full, err := s.Resolve(filepath.Join(uSeg, iSeg))
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(full)
+}
+
+// DeleteScopedDir removes <root>/<userID>/<namespace>/<entityID>.
+func (s *Storage) DeleteScopedDir(userID, namespace, entityID string) error {
+	uSeg, err := sanitizeSegment(userID)
+	if err != nil {
+		return err
+	}
+	nSeg, err := sanitizeSegment(namespace)
+	if err != nil {
+		return err
+	}
+	eSeg, err := sanitizeSegment(entityID)
+	if err != nil {
+		return err
+	}
+	full, err := s.Resolve(filepath.Join(uSeg, nSeg, eSeg))
 	if err != nil {
 		return err
 	}

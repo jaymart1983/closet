@@ -9,8 +9,8 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 )
 
-const closetMCPInstructions = `Closet is a personal AI wardrobe, outfit stylist, and smart packing list manager.
-Use these tools to browse and search the user's wardrobe items, check stylist preferences and live local weather, ask the AI stylist for outfit recommendations grounded in real item IDs, save curated outfits, and view or create destination packing plans.`
+const closetMCPInstructions = `Closet is a personal AI wardrobe, Personal Space organizer, AI Sync Routines engine, Virtual Try-On Fitting Room, Style Explore Shopper, outfit stylist, and smart packing list manager.
+Use these tools to browse wardrobe items, inspect Personal Space tiles, trigger AI Sync Routines, browse Virtual Try-On looks and Style Explore recommendations, ask the AI stylist for outfit recommendations grounded in real item IDs, save curated outfits, and build destination packing plans.`
 
 // RegisterMCP configures Closet's MCP server metadata, icons, and domain tools.
 func (s *Service) RegisterMCP(srv *mcp.Server) {
@@ -26,8 +26,8 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 	srv.SetServerInfo(mcp.ServerInfo{
 		Name:         "closet",
 		Title:        "Closet",
-		Version:      "1.0.0",
-		Description:  "Personal AI wardrobe organizer, outfit stylist, and smart packing list builder.",
+		Version:      "2.0.0",
+		Description:  "Personal AI wardrobe, Personal Space tiles, AI sync routines, Virtual Try-On fitting room, Style Explore shopper, outfit stylist, and smart packing list builder.",
 		WebsiteURL:   origin,
 		Icons:        icons,
 		Instructions: closetMCPInstructions,
@@ -43,10 +43,11 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 	// 1. list_wardrobe
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "list_wardrobe",
-		Description:   "List wardrobe items with optional category, search query, and favorites filters.",
+		Description:   "List wardrobe items with optional category, garment_slot, search query, and favorites filters.",
 		RequiredScope: mcp.ScopeRead,
 		InputSchema: objSchema(map[string]any{
 			"category":        map[string]any{"type": "string", "description": "Optional category (top, bottom, dress, outerwear, shoes, bag, accessory, activewear, other)"},
+			"garment_slot":    map[string]any{"type": "string", "description": "Optional garment slot (upper, lower, dress, outerwear, socks, shoes, underwear, bra, accessory)"},
 			"query":           map[string]any{"type": "string", "description": "Optional keyword search across title, color, tags, pattern, notes"},
 			"favorite_only":   map[string]any{"type": "boolean"},
 			"exclude_laundry": map[string]any{"type": "boolean"},
@@ -58,6 +59,7 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 			}
 			var args struct {
 				Category       string `json:"category"`
+				GarmentSlot    string `json:"garment_slot"`
 				Query          string `json:"query"`
 				FavoriteOnly   bool   `json:"favorite_only"`
 				ExcludeLaundry bool   `json:"exclude_laundry"`
@@ -65,6 +67,7 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 			_ = json.Unmarshal(raw, &args)
 			items, err := s.ListItems(ctx, uid, ItemFilter{
 				Category:       args.Category,
+				GarmentSlot:    args.GarmentSlot,
 				Search:         args.Query,
 				FavoriteOnly:   args.FavoriteOnly,
 				ExcludeLaundry: args.ExcludeLaundry,
@@ -100,12 +103,13 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 	// 3. update_wardrobe_item
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "update_wardrobe_item",
-		Description:   "Update metadata, favorite status, laundry status, or log a wear for a wardrobe item.",
+		Description:   "Update metadata, garment_slot, favorite status, laundry status, or log a wear for a wardrobe item.",
 		RequiredScope: mcp.ScopeWrite,
 		InputSchema: objSchema(map[string]any{
 			"item_id":      map[string]any{"type": "string"},
 			"title":        map[string]any{"type": "string"},
 			"category":     map[string]any{"type": "string"},
+			"garment_slot": map[string]any{"type": "string"},
 			"notes":        map[string]any{"type": "string"},
 			"favorite":     map[string]any{"type": "boolean"},
 			"in_laundry":   map[string]any{"type": "boolean"},
@@ -150,7 +154,7 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 	// 5. ask_stylist
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "ask_stylist",
-		Description:   "Ask the Closet AI Stylist for outfit ideas using the user's real wardrobe, live local weather, and standing considerations.",
+		Description:   "Ask the Closet AI Stylist for outfit ideas using the user's real wardrobe, Personal Space My Style notes, live local weather, and standing considerations.",
 		RequiredScope: mcp.ScopeWrite,
 		InputSchema: objSchema(map[string]any{
 			"prompt":    map[string]any{"type": "string", "description": "Styling question or occasion (e.g. 'Casual brunch today, lots of walking')"},
@@ -244,7 +248,7 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 	// 9. create_packing_trip
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "create_packing_trip",
-		Description:   "Build an AI capsule packing list and day-by-day outfit itinerary for a trip using destination weather and the user's real wardrobe.",
+		Description:   "Build an AI capsule packing list and day-by-day outfit itinerary for a trip using destination weather, Personal Space Travel Essentials, and the user's real wardrobe.",
 		RequiredScope: mcp.ScopeWrite,
 		InputSchema: objSchema(map[string]any{
 			"destination":    map[string]any{"type": "string"},
@@ -261,6 +265,113 @@ func (s *Service) RegisterMCP(srv *mcp.Server) {
 			var req CreatePackingTripRequest
 			_ = json.Unmarshal(raw, &req)
 			return s.CreatePackingTrip(ctx, uid, req)
+		},
+	})
+
+	// 10. list_space_tiles
+	srv.RegisterTool(mcp.ToolDefinition{
+		Name:          "list_space_tiles",
+		Description:   "List the user's Personal Space tiles (Closet Clothes, My Style, Travel Essentials, and custom tiles with modular blocks).",
+		RequiredScope: mcp.ScopeRead,
+		InputSchema:   objSchema(map[string]any{}),
+		Handler: func(ctx context.Context, p *mcp.Principal, _ json.RawMessage) (any, error) {
+			uid, err := requireUser(p)
+			if err != nil {
+				return nil, err
+			}
+			tiles, err := s.ListSpaceTiles(ctx, uid)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"count": len(tiles), "tiles": tiles}, nil
+		},
+	})
+
+	// 11. list_routines
+	srv.RegisterTool(mcp.ToolDefinition{
+		Name:          "list_routines",
+		Description:   "List tile-linked AI routines (closet_sync, style_profile, custom) and their latest run summaries.",
+		RequiredScope: mcp.ScopeRead,
+		InputSchema:   objSchema(map[string]any{}),
+		Handler: func(ctx context.Context, p *mcp.Principal, _ json.RawMessage) (any, error) {
+			uid, err := requireUser(p)
+			if err != nil {
+				return nil, err
+			}
+			routines, err := s.ListRoutines(ctx, uid)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"count": len(routines), "routines": routines}, nil
+		},
+	})
+
+	// 12. run_routine
+	srv.RegisterTool(mcp.ToolDefinition{
+		Name:          "run_routine",
+		Description:   "Trigger a tile-linked AI routine by UUID (for example, syncing new/removed photos from linked Personal Space tiles).",
+		RequiredScope: mcp.ScopeWrite,
+		InputSchema: objSchema(map[string]any{
+			"routine_id": map[string]any{"type": "string", "description": "AI routine UUID"},
+		}, "routine_id"),
+		Handler: func(ctx context.Context, p *mcp.Principal, raw json.RawMessage) (any, error) {
+			uid, err := requireUser(p)
+			if err != nil {
+				return nil, err
+			}
+			var args struct {
+				RoutineID string `json:"routine_id"`
+			}
+			_ = json.Unmarshal(raw, &args)
+			rt, runRec, err := s.RunRoutine(ctx, uid, args.RoutineID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"routine": rt, "run": runRec}, nil
+		},
+	})
+
+	// 13. list_explore_recommendations
+	srv.RegisterTool(mcp.ToolDefinition{
+		Name:          "list_explore_recommendations",
+		Description:   "List AI Style Explore shopping recommendations and wishlist items.",
+		RequiredScope: mcp.ScopeRead,
+		InputSchema: objSchema(map[string]any{
+			"wishlist_only": map[string]any{"type": "boolean"},
+		}),
+		Handler: func(ctx context.Context, p *mcp.Principal, raw json.RawMessage) (any, error) {
+			uid, err := requireUser(p)
+			if err != nil {
+				return nil, err
+			}
+			var args struct {
+				WishlistOnly bool `json:"wishlist_only"`
+			}
+			_ = json.Unmarshal(raw, &args)
+			recs, err := s.ListExploreRecommendations(ctx, uid, args.WishlistOnly, 40)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"count": len(recs), "recommendations": recs}, nil
+		},
+	})
+
+	// 14. list_tryon_sessions
+	srv.RegisterTool(mcp.ToolDefinition{
+		Name:          "list_tryon_sessions",
+		Description:   "List Virtual Try-On Fitting Room sessions and favorite looks.",
+		RequiredScope: mcp.ScopeRead,
+		InputSchema:   objSchema(map[string]any{}),
+		Handler: func(ctx context.Context, p *mcp.Principal, _ json.RawMessage) (any, error) {
+			uid, err := requireUser(p)
+			if err != nil {
+				return nil, err
+			}
+			sessions, err := s.ListTryOnSessions(ctx, uid)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"count": len(sessions), "sessions": sessions}, nil
 		},
 	})
 }

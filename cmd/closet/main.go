@@ -90,7 +90,9 @@ func main() {
 		GeminiModel:      geminiModel,
 		GeminiImageModel: imageModel,
 		AppCommit:        strings.TrimSpace(os.Getenv("APP_COMMIT")),
+		AffiliateWrapURL: strings.TrimSpace(os.Getenv("CLOSET_AFFILIATE_WRAPPER_TEMPLATE")),
 	})
+	domSvc.StartRoutineScheduler(ctx)
 	defer domSvc.Close()
 
 	authStore := auth.NewPostgresStore(pool)

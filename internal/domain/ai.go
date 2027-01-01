@@ -17,6 +17,9 @@ import (
 
 const geminiAPIBase = "https://generativelanguage.googleapis.com/v1beta/models"
 
+// ErrSafetyFiltered is returned when Gemini declines to generate/edit an image due to safety filters.
+var ErrSafetyFiltered = errors.New("image generation was filtered by AI safety guidelines")
+
 // AllowedGeminiModels restricts user-selected chat models to safe known Gemini endpoints.
 var AllowedGeminiModels = map[string]bool{
 	"gemini-2.5-flash":      true,
@@ -25,8 +28,23 @@ var AllowedGeminiModels = map[string]bool{
 	"gemini-2.0-flash":      true,
 }
 
+// InlineImageInput carries an image payload for multimodal Gemini prompts.
+type InlineImageInput struct {
+	Label    string
+	MIMEType string
+	Bytes    []byte
+}
+
+// TryOnGarmentInput represents one garment image + metadata sent into Virtual Try-On rendering.
+type TryOnGarmentInput struct {
+	Slot     string
+	Title    string
+	MIMEType string
+	Bytes    []byte
+}
+
 // AIClient handles Gemini Vision auto-tagging, Studio Polish image generation,
-// AI Stylist chat, and Smart Packing List planning.
+// Virtual Try-On, Grounded Style Explore, AI Stylist chat, and Smart Packing List planning.
 type AIClient struct {
 	apiKey       string
 	defaultModel string
@@ -46,7 +64,7 @@ func NewAIClient(apiKey, defaultModel, imageModel string) *AIClient {
 		apiKey:       strings.TrimSpace(apiKey),
 		defaultModel: defaultModel,
 		imageModel:   imageModel,
-		httpClient:   &http.Client{Timeout: 75 * time.Second},
+		httpClient:   &http.Client{Timeout: 95 * time.Second},
 	}
 }
 
@@ -63,7 +81,24 @@ func (a *AIClient) resolveModel(requested string) string {
 	return a.defaultModel
 }
 
-// AnalyzeGarment runs Gemini Vision on a garment photo to auto-tag wardrobe metadata.
+func (a *AIClient) imageModelsOrder() []string {
+	models := []string{a.imageModel}
+	for _, fallback := range []string{"gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"} {
+		found := false
+		for _, m := range models {
+			if m == fallback {
+				found = true
+				break
+			}
+		}
+		if !found {
+			models = append(models, fallback)
+		}
+	}
+	return models
+}
+
+// AnalyzeGarment runs Gemini Vision on a garment photo to auto-tag wardrobe metadata including garment_slot.
 func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeType string) (*GarmentAnalysis, error) {
 	if !a.Enabled() {
 		return nil, errors.New("gemini api key is not configured")
@@ -76,7 +111,8 @@ func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeTy
 {
   "title": "Short descriptive 3-6 word name (e.g. Cream Ribbed Cashmere Crewneck, High-Rise Dark Wash Straight Jeans)",
   "category": "one of: top, bottom, dress, outerwear, shoes, bag, accessory, activewear, other",
-  "subcategory": "specific type e.g. cardigan, blouse, ankle boots, tote bag, midi dress, trench coat",
+  "garment_slot": "one of: upper, lower, dress, outerwear, socks, shoes, underwear, bra, accessory",
+  "subcategory": "specific type e.g. cardigan, blouse, ankle boots, tote bag, midi dress, trench coat, crew socks, bralette",
   "colors": ["primary color", "secondary color if any"],
   "pattern": "e.g. solid, striped, floral, plaid, polka dot, houndstooth, knit texture, graphic",
   "fabric_weight": "one of: light, medium, heavy",
@@ -122,6 +158,7 @@ func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeTy
 	}
 	parsed.Category = normalizeCategory(parsed.Category)
 	parsed.Subcategory = strings.TrimSpace(parsed.Subcategory)
+	parsed.GarmentSlot = NormalizeGarmentSlot(parsed.GarmentSlot, parsed.Category, parsed.Subcategory, parsed.Title)
 	parsed.Colors = cleanStringSlice(parsed.Colors, 5)
 	if len(parsed.Colors) == 0 {
 		parsed.Colors = []string{"neutral"}
@@ -141,7 +178,8 @@ func (a *AIClient) AnalyzeGarment(ctx context.Context, imageBytes []byte, mimeTy
 	return &parsed, nil
 }
 
-// StudioPolishGarment calls Gemini native image editing to render a crisp editorial flat-lay product shot.
+// StudioPolishGarment calls Gemini native image editing to render a crisp editorial flat-lay product shot
+// ready for both the Closet grid and Virtual Try-On layering.
 func (a *AIClient) StudioPolishGarment(ctx context.Context, imageBytes []byte, mimeType string) ([]byte, error) {
 	if !a.Enabled() {
 		return nil, errors.New("gemini api key is not configured")
@@ -150,50 +188,148 @@ func (a *AIClient) StudioPolishGarment(ctx context.Context, imageBytes []byte, m
 		mimeType = "image/jpeg"
 	}
 
-	prompt := `Create a clean boutique studio product photograph (flat-lay) of this exact clothing item or accessory centered on a soft, solid warm-white background (#FAF8F4). Neatly straighten and lightly steam the garment, use even soft natural studio lighting with a very gentle soft shadow beneath it, remove any hanger, hands, bedsheets, floor, tags, or background clutter, and strictly preserve the exact color, fabric texture, pattern, cut, buttons, and details of the original piece.`
+	prompt := `Create a clean boutique studio product photograph (neatly laid flat and front-facing) of this exact clothing item or accessory centered on a soft, solid warm-white background (#FAF8F4). Neatly flatten and lightly steam the garment so it is ready for virtual try-on layering, apply even soft natural studio lighting with a very gentle soft shadow beneath it, remove any hanger, hands, bedsheets, floor, tags, or background clutter, and strictly preserve the exact color, fabric texture, pattern, cut, buttons, and details of the original piece.`
 
-	modelsToTry := []string{a.imageModel}
-	for _, fallback := range []string{"gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"} {
-		found := false
-		for _, m := range modelsToTry {
-			if m == fallback {
-				found = true
-				break
-			}
-		}
-		if !found {
-			modelsToTry = append(modelsToTry, fallback)
-		}
+	parts := []map[string]any{
+		{"text": prompt},
+		{
+			"inlineData": map[string]any{
+				"mimeType": mimeType,
+				"data":     base64.StdEncoding.EncodeToString(imageBytes),
+			},
+		},
+	}
+	return a.callImageEditMulti(ctx, parts)
+}
+
+// PrepareFittingAvatar prepares a full-body photo for the Virtual Try-On Fitting Room.
+// mode == "lighting_only" skips basewear normalization and only cleans up studio lighting & backdrop.
+func (a *AIClient) PrepareFittingAvatar(ctx context.Context, imageBytes []byte, mimeType, mode string) ([]byte, error) {
+	if !a.Enabled() {
+		return nil, errors.New("gemini api key is not configured")
+	}
+	if mimeType == "" {
+		mimeType = "image/jpeg"
 	}
 
+	var prompt string
+	if mode == "lighting_only" {
+		prompt = `Edit this full-body portrait into a clean boutique virtual fitting-room studio photo. Strictly preserve the person's exact face, expression, hair, height, body proportions, skin tone, and natural standing pose. Replace the background with a clean, soft, warm-parchment neutral studio fitting-room backdrop (#F4EFE6) with gentle floor shadow, even out soft diffused natural lighting across the full figure, and apply subtle natural skin smoothing while keeping the person looking completely authentic and realistic.`
+	} else {
+		prompt = `Edit this full-body portrait into a clean boutique virtual fitting-room studio reference photo so garments can layer neatly over her natural silhouette. Strictly preserve the person's exact face, hair, body proportions, posture, skin tone, and natural standing pose. Replace the background with a clean, solid soft warm-parchment studio fitting-room backdrop (#F4EFE6) with soft even studio lighting and subtle natural skin smoothing. Render her clothing/base layer as modest, seamless, neutral matte athletic/fitted basewear (a simple fitted crew/scoop-neck tank top and fitted bike shorts) closely matched to a soft neutral tone harmonizing with her skin tone so virtual outfits layer cleanly without bulk or visual clutter.`
+	}
+
+	parts := []map[string]any{
+		{"text": prompt},
+		{
+			"inlineData": map[string]any{
+				"mimeType": mimeType,
+				"data":     base64.StdEncoding.EncodeToString(imageBytes),
+			},
+		},
+	}
+	return a.callImageEditMulti(ctx, parts)
+}
+
+// RenderVirtualTryOn composites the selected garments onto the user's fitting room avatar.
+func (a *AIClient) RenderVirtualTryOn(ctx context.Context, avatarBytes []byte, avatarMime string, garments []TryOnGarmentInput) ([]byte, error) {
+	if !a.Enabled() {
+		return nil, errors.New("gemini api key is not configured")
+	}
+	if len(garments) == 0 {
+		return nil, errors.New("select at least one garment to try on")
+	}
+	if avatarMime == "" {
+		avatarMime = "image/jpeg"
+	}
+
+	var descLines []string
+	for i, g := range garments {
+		slot := g.Slot
+		if slot == "" {
+			slot = "garment"
+		}
+		descLines = append(descLines, fmt.Sprintf("- Reference image %d (%s): %s", i+2, slot, g.Title))
+	}
+
+	prompt := fmt.Sprintf(`You are a high-fashion editorial virtual fitting-room photographer.
+Image 1 is the person (model). Images 2..%d are the EXACT garments/accessories to dress her in:
+%s
+
+Create a photorealistic, full-body boutique fitting-room photograph of the EXACT person from Image 1 wearing ALL of the provided garments layered naturally together:
+1. Strictly preserve the person's exact face, hair, skin tone, height, body proportions, hands, and standing pose from Image 1.
+2. Faithfully reproduce each garment's exact color, print/pattern, fabric drape, texture, neckline, length, and details from its reference image.
+3. Layer garments naturally in realistic order (basewear/tops under outerwear, bottoms fitted naturally at the waist, socks inside shoes, accessories placed naturally).
+4. Keep the clean, bright, soft warm-parchment studio fitting-room backdrop and even natural studio lighting. Do not add text, watermarks, or extra garments not requested.`,
+		len(garments)+1,
+		strings.Join(descLines, "\n"),
+	)
+
+	parts := make([]map[string]any, 0, len(garments)+2)
+	parts = append(parts,
+		map[string]any{"text": prompt},
+		map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": avatarMime,
+				"data":     base64.StdEncoding.EncodeToString(avatarBytes),
+			},
+		},
+	)
+	for _, g := range garments {
+		m := g.MIMEType
+		if m == "" {
+			m = "image/png"
+		}
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": m,
+				"data":     base64.StdEncoding.EncodeToString(g.Bytes),
+			},
+		})
+	}
+	return a.callImageEditMulti(ctx, parts)
+}
+
+// GenerateGarmentPreviewCard creates a clean boutique product flat-lay illustration/photo for an Explore item
+// when a retailer blocks image hotlinking so every Explore item is Try-On ready.
+func (a *AIClient) GenerateGarmentPreviewCard(ctx context.Context, title, brand, colorName, slot string) ([]byte, error) {
+	if !a.Enabled() {
+		return nil, errors.New("gemini api key is not configured")
+	}
+	prompt := fmt.Sprintf(
+		`Create a crisp boutique e-commerce studio product photograph (clean front-facing flat-lay on a solid soft warm-white background #FAF8F4, zero text, zero watermarks, zero models or hangers) of a single fashion item: %s (garment type: %s, color: %s, aesthetic inspired by %s). Soft even natural studio lighting with a very gentle shadow, realistic fabric texture and tailoring, centered cleanly for virtual try-on.`,
+		title, slot, colorName, brand,
+	)
+	parts := []map[string]any{{"text": prompt}}
+	return a.callImageEditMulti(ctx, parts)
+}
+
+func (a *AIClient) callImageEditMulti(ctx context.Context, parts []map[string]any) ([]byte, error) {
 	var lastErr error
-	for _, model := range modelsToTry {
-		imgBytes, err := a.callImageEdit(ctx, model, prompt, imageBytes, mimeType)
+	for _, model := range a.imageModelsOrder() {
+		imgBytes, err := a.callSingleImageModel(ctx, model, parts)
 		if err == nil && len(imgBytes) > 0 {
 			return imgBytes, nil
 		}
 		lastErr = err
+		// If explicitly safety-filtered, don't loop futilely unless a fallback might help;
+		// actually breaking immediately preserves fast graceful 422 response.
+		if errors.Is(err, ErrSafetyFiltered) {
+			return nil, err
+		}
 	}
 	if lastErr == nil {
-		lastErr = errors.New("studio polish did not return an image")
+		lastErr = errors.New("image generation did not return an image")
 	}
 	return nil, lastErr
 }
 
-func (a *AIClient) callImageEdit(ctx context.Context, model, prompt string, imageBytes []byte, mimeType string) ([]byte, error) {
+func (a *AIClient) callSingleImageModel(ctx context.Context, model string, parts []map[string]any) ([]byte, error) {
 	payload := map[string]any{
 		"contents": []map[string]any{
 			{
-				"role": "user",
-				"parts": []map[string]any{
-					{"text": prompt},
-					{
-						"inlineData": map[string]any{
-							"mimeType": mimeType,
-							"data":     base64.StdEncoding.EncodeToString(imageBytes),
-						},
-					},
-				},
+				"role":  "user",
+				"parts": parts,
 			},
 		},
 		"generationConfig": map[string]any{
@@ -217,7 +353,7 @@ func (a *AIClient) callImageEdit(ctx context.Context, model, prompt string, imag
 		return nil, err
 	}
 	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 28<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -226,9 +362,14 @@ func (a *AIClient) callImageEdit(ctx context.Context, model, prompt string, imag
 	}
 
 	var parsed struct {
+		PromptFeedback *struct {
+			BlockReason string `json:"blockReason"`
+		} `json:"promptFeedback"`
 		Candidates []struct {
-			Content struct {
+			FinishReason string `json:"finishReason"`
+			Content      struct {
 				Parts []struct {
+					Text       string `json:"text"`
 					InlineData *struct {
 						MimeType string `json:"mimeType"`
 						Data     string `json:"data"`
@@ -244,7 +385,15 @@ func (a *AIClient) callImageEdit(ctx context.Context, model, prompt string, imag
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return nil, err
 	}
+	if parsed.PromptFeedback != nil && parsed.PromptFeedback.BlockReason != "" {
+		return nil, fmt.Errorf("%w (%s)", ErrSafetyFiltered, parsed.PromptFeedback.BlockReason)
+	}
+
+	var finishReasons []string
 	for _, c := range parsed.Candidates {
+		if c.FinishReason != "" {
+			finishReasons = append(finishReasons, c.FinishReason)
+		}
 		for _, p := range c.Content.Parts {
 			var b64 string
 			if p.InlineData != nil && p.InlineData.Data != "" {
@@ -260,8 +409,250 @@ func (a *AIClient) callImageEdit(ctx context.Context, model, prompt string, imag
 			}
 		}
 	}
+
+	for _, fr := range finishReasons {
+		upper := strings.ToUpper(fr)
+		if strings.Contains(upper, "SAFETY") || strings.Contains(upper, "PROHIBITED") || strings.Contains(upper, "BLOCKLIST") || upper == "IMAGE_OTHER" || upper == "NO_IMAGE" {
+			return nil, fmt.Errorf("%w (%s)", ErrSafetyFiltered, fr)
+		}
+	}
 	return nil, fmt.Errorf("model %s returned no image data", model)
 }
+
+// --- Grounded AI Style Explore & Smart Shopper ---
+
+// ExploreAIItem is one recommendation parsed from Gemini grounded search output.
+type ExploreAIItem struct {
+	Title         string   `json:"title"`
+	Brand         string   `json:"brand"`
+	Retailer      string   `json:"retailer"`
+	Category      string   `json:"category"`
+	GarmentSlot   string   `json:"garment_slot"`
+	Color         string   `json:"color"`
+	PriceEstimate string   `json:"price_estimate"`
+	ProductURL    string   `json:"product_url"`
+	ImageURL      string   `json:"image_url"`
+	WhyItFits     string   `json:"why_it_fits"`
+	StyleTags     []string `json:"style_tags"`
+}
+
+// ExploreAIResponse holds the AI style profile + discovered real products.
+type ExploreAIResponse struct {
+	StyleProfile    ExploreStyleProfile `json:"style_profile"`
+	Recommendations []ExploreAIItem     `json:"recommendations"`
+}
+
+// ExploreShopWithGrounding uses Gemini with Google Search grounding + Personal Space visual & text context
+// to find real, fashionable clothing items to shop and try on.
+func (a *AIClient) ExploreShopWithGrounding(
+	ctx context.Context,
+	requestedModel string,
+	mode string,
+	userPrompt string,
+	garmentSlot string,
+	budget string,
+	tilesContext string,
+	closetSummary string,
+	inspoImages []InlineImageInput,
+) (*ExploreAIResponse, string, error) {
+	if !a.Enabled() {
+		return nil, "", errors.New("gemini api key is not configured")
+	}
+	model := a.resolveModel(requestedModel)
+
+	modeInstruction := `MODE: MATCH MY STYLE — Find real, currently available clothing pieces that seamlessly harmonize with her aesthetic, color palette, silhouettes, and existing closet so she can effortlessly mix & match them.`
+	if mode == "expand_style" {
+		modeInstruction = `MODE: FASHIONABLE NEW IDEAS (EXPAND STYLE) — Keep her flattering proportions and taste in mind, while gently introducing fresh, current, elevated silhouettes, textures, or accent colors she doesn't already own to expand her wardrobe creatively.`
+	}
+
+	slotFilter := "Any wardrobe slot (curate a balanced variety of tops, bottoms, dresses, outerwear, shoes, or accessories)."
+	if ValidGarmentSlots[garmentSlot] {
+		slotFilter = fmt.Sprintf("Focus primarily on garment_slot = %q.", garmentSlot)
+	}
+	budgetLine := "No strict price cap — suggest stylish, well-reviewed options across accessible boutique and contemporary brands."
+	if strings.TrimSpace(budget) != "" {
+		budgetLine = "Target budget: " + strings.TrimSpace(budget)
+	}
+	reqLine := strings.TrimSpace(userPrompt)
+	if reqLine == "" {
+		reqLine = "Curate 6 standout, real, wearable pieces tailored to my Personal Space notes, inspiration photos, and current closet."
+	}
+
+	promptText := fmt.Sprintf(`You are Closet's editorial personal shopper and fashion scout. Use Google Search to find REAL, currently available fashion pieces from reputable retailers (e.g. Madewell, Quince, Everlane, Sézane, Aritzia, J.Crew, Anthropologie, Nordstrom, Abercrombie, Mango, Reformation, Zara, Banana Republic, Free People, Nike, Adidas, etc.).
+
+%s
+SLOT FOCUS: %s
+BUDGET: %s
+USER REQUEST: %s
+
+PERSONAL SPACE TILES CONTEXT:
+%s
+
+EXISTING CLOSET SUMMARY:
+%s
+
+Inspect any attached inspiration photos from her Personal Space tiles alongside her notes and closet above.
+Return ONLY a single valid JSON object (no markdown commentary outside the JSON) matching this exact structure:
+{
+  "style_profile": {
+    "headline": "Short 4-7 word boutique style title (e.g. Warm Minimalist with Effortless Tailoring)",
+    "summary": "2 warm, insightful sentences describing her personal style based on her tiles & closet.",
+    "signature_vibes": ["vibe 1", "vibe 2", "vibe 3", "vibe 4"],
+    "color_palette": ["color 1", "color 2", "color 3", "color 4"],
+    "mode_note": "1 short sentence explaining how these picks match or expand her style."
+  },
+  "recommendations": [
+    {
+      "title": "Exact real product name",
+      "brand": "Brand name",
+      "retailer": "Retailer name (e.g. Nordstrom, Madewell, Quince)",
+      "category": "one of: top, bottom, dress, outerwear, shoes, bag, accessory, activewear, other",
+      "garment_slot": "one of: upper, lower, dress, outerwear, socks, shoes, underwear, bra, accessory",
+      "color": "Specific colorway (e.g. Warm Oat, Espresso, Soft Sage)",
+      "price_estimate": "$XX - $YY or $XX",
+      "product_url": "Real https:// product or retailer search URL discovered via Google Search",
+      "image_url": "Direct https:// product image URL if found, or empty string",
+      "why_it_fits": "1-2 sentences tying directly back to her Personal Space tiles or existing Closet pieces",
+      "style_tags": ["tag1", "tag2", "tag3"]
+    }
+  ]
+}
+Return 6 diverse, real items.`,
+		modeInstruction, slotFilter, budgetLine, reqLine, tilesContext, closetSummary,
+	)
+
+	parts := make([]map[string]any, 0, len(inspoImages)+1)
+	parts = append(parts, map[string]any{"text": promptText})
+	for _, img := range inspoImages {
+		if len(img.Bytes) == 0 {
+			continue
+		}
+		m := img.MIMEType
+		if m == "" {
+			m = "image/jpeg"
+		}
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": m,
+				"data":     base64.StdEncoding.EncodeToString(img.Bytes),
+			},
+		})
+	}
+
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{
+				"role":  "user",
+				"parts": parts,
+			},
+		},
+		"tools": []map[string]any{
+			{"google_search": map[string]any{}},
+		},
+		"generationConfig": map[string]any{
+			"temperature": 0.5,
+		},
+	}
+
+	rawText, groundingURLs, err := a.generateTextWithGrounding(ctx, model, payload)
+	if err != nil {
+		// Graceful fallback without search tool if grounded search quota/model fails
+		delete(payload, "tools")
+		payload["generationConfig"] = map[string]any{
+			"temperature":      0.5,
+			"responseMimeType": "application/json",
+		}
+		rawText, err = a.generateText(ctx, model, payload)
+		if err != nil {
+			return nil, model, err
+		}
+	}
+
+	var parsed ExploreAIResponse
+	if err := json.Unmarshal([]byte(extractJSONObject(rawText)), &parsed); err != nil {
+		return nil, model, fmt.Errorf("parse explore recommendations json: %w", err)
+	}
+
+	for i := range parsed.Recommendations {
+		r := &parsed.Recommendations[i]
+		r.Title = strings.TrimSpace(r.Title)
+		r.Brand = strings.TrimSpace(r.Brand)
+		r.Retailer = strings.TrimSpace(r.Retailer)
+		if r.Retailer == "" {
+			r.Retailer = r.Brand
+		}
+		r.Category = normalizeCategory(r.Category)
+		r.GarmentSlot = NormalizeGarmentSlot(r.GarmentSlot, r.Category, "", r.Title)
+		r.Color = strings.TrimSpace(r.Color)
+		r.PriceEstimate = strings.TrimSpace(r.PriceEstimate)
+		r.WhyItFits = strings.TrimSpace(r.WhyItFits)
+		r.StyleTags = cleanStringSlice(r.StyleTags, 6)
+		// Ensure product URL is safe https:// (fallback to clean Google Shopping search if missing or invalid)
+		r.ProductURL = sanitizeShoppingURL(r.ProductURL, r.Brand, r.Title, groundingURLs)
+	}
+
+	return &parsed, model, nil
+}
+
+// RunCustomRoutineAI executes a natural-language style_profile or custom AI Routine over linked tiles + wardrobe.
+func (a *AIClient) RunCustomRoutineAI(ctx context.Context, routine *AIRoutine, tilesContext, wardrobeContext string) (*RoutineSummary, error) {
+	if !a.Enabled() {
+		return &RoutineSummary{
+			Message:    "Routine reviewed your linked tiles (configure GEMINI_API_KEY for AI analysis).",
+			FinishedAt: time.Now().UTC().Format(time.RFC3339),
+		}, nil
+	}
+
+	prompt := fmt.Sprintf(`You are Closet's personal AI Routine assistant.
+ROUTINE NAME: %s
+ROUTINE TYPE: %s
+USER INSTRUCTIONS:
+%s
+
+LINKED PERSONAL SPACE TILES:
+%s
+
+CURRENT WARDROBE SUMMARY:
+%s
+
+Return ONLY valid JSON:
+{
+  "message": "Clear, encouraging 2-3 sentence summary of what you analyzed and discovered.",
+  "highlights": ["3 to 5 concise bullet-point insights, style patterns, or actionable suggestions"]
+}`, routine.Name, routine.RoutineType, routine.Instructions, tilesContext, wardrobeContext)
+
+	payload := map[string]any{
+		"contents": []map[string]any{
+			{"role": "user", "parts": []map[string]any{{"text": prompt}}},
+		},
+		"generationConfig": map[string]any{
+			"temperature":      0.45,
+			"responseMimeType": "application/json",
+		},
+	}
+
+	raw, err := a.generateText(ctx, a.defaultModel, payload)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		Message    string   `json:"message"`
+		Highlights []string `json:"highlights"`
+	}
+	if err := json.Unmarshal([]byte(extractJSONObject(raw)), &res); err != nil {
+		return &RoutineSummary{
+			Message:    strings.TrimSpace(raw),
+			FinishedAt: time.Now().UTC().Format(time.RFC3339),
+		}, nil
+	}
+	return &RoutineSummary{
+		Message:    strings.TrimSpace(res.Message),
+		Highlights: cleanStringSlice(res.Highlights, 8),
+		FinishedAt: time.Now().UTC().Format(time.RFC3339),
+	}, nil
+}
+
+// --- AI Stylist Chat ---
 
 // StylistResponse is the structured JSON returned by Gemini for Stylist chat turns.
 type StylistResponse struct {
@@ -274,6 +665,7 @@ type CompactWardrobeEntry struct {
 	ID           string   `json:"id"`
 	Title        string   `json:"title"`
 	Category     string   `json:"category"`
+	GarmentSlot  string   `json:"garment_slot,omitempty"`
 	Subcategory  string   `json:"subcategory,omitempty"`
 	Colors       []string `json:"colors,omitempty"`
 	Pattern      string   `json:"pattern,omitempty"`
@@ -293,6 +685,7 @@ func buildCompactCatalog(items []WardrobeItem, includeWearStats bool) []CompactW
 			ID:           it.ID,
 			Title:        it.Title,
 			Category:     it.Category,
+			GarmentSlot:  it.GarmentSlot,
 			Subcategory:  it.Subcategory,
 			Colors:       it.Colors,
 			Pattern:      it.Pattern,
@@ -321,6 +714,7 @@ func (a *AIClient) StylistChat(
 	weather *WeatherSnapshot,
 	items []WardrobeItem,
 	history []StylistMessage,
+	spaceStyleContext string,
 	userPrompt string,
 ) (*StylistResponse, string, error) {
 	if !a.Enabled() {
@@ -349,6 +743,9 @@ func (a *AIClient) StylistChat(
 	customRules := ""
 	if prefs != nil && strings.TrimSpace(prefs.CustomStyleRules) != "" {
 		customRules = "\nUSER'S CUSTOM STYLE RULES:\n" + strings.TrimSpace(prefs.CustomStyleRules) + "\n"
+	}
+	if strings.TrimSpace(spaceStyleContext) != "" {
+		customRules += "\nUSER'S PERSONAL SPACE STYLE NOTES:\n" + strings.TrimSpace(spaceStyleContext) + "\n"
 	}
 
 	systemPrompt := fmt.Sprintf(`You are Closet's warm, tasteful, practical personal wardrobe stylist.
@@ -387,7 +784,6 @@ STRICT RESPONSE RULES:
 	)
 
 	contents := make([]map[string]any, 0, len(history)+1)
-	// Include last 8 turns of conversation for natural follow-ups
 	startIdx := 0
 	if len(history) > 8 {
 		startIdx = len(history) - 8
@@ -430,11 +826,9 @@ STRICT RESPONSE RULES:
 
 	var parsed StylistResponse
 	if err := json.Unmarshal([]byte(extractJSONObject(rawText)), &parsed); err != nil {
-		// Graceful text fallback if JSON had unexpected formatting
 		return &StylistResponse{Message: strings.TrimSpace(rawText), Outfits: []SuggestedOutfit{}}, model, nil
 	}
 
-	// Verify all suggested item_ids belong to user's actual wardrobe catalog.
 	validIDs := make(map[string]bool, len(items))
 	for _, it := range items {
 		validIDs[it.ID] = true
@@ -464,7 +858,8 @@ type PackingAIResponse struct {
 	DayPlans     []DayPlan     `json:"day_plans"`
 }
 
-// GeneratePackingPlan builds or refines a smart capsule packing list and day-by-day outfit schedule.
+// GeneratePackingPlan builds or refines a smart capsule packing list and day-by-day outfit schedule,
+// automatically incorporating the user's Personal Space Travel Essentials checklists.
 func (a *AIClient) GeneratePackingPlan(
 	ctx context.Context,
 	requestedModel string,
@@ -475,6 +870,7 @@ func (a *AIClient) GeneratePackingPlan(
 	occasionNotes string,
 	weather *WeatherSnapshot,
 	items []WardrobeItem,
+	travelEssentials []string,
 	existing *PackingTrip,
 	userMessage string,
 ) (*PackingAIResponse, string, error) {
@@ -489,6 +885,11 @@ func (a *AIClient) GeneratePackingPlan(
 	catalog := buildCompactCatalog(items, false)
 	catalogJSON, _ := json.Marshal(catalog)
 	weatherJSON, _ := json.Marshal(weather)
+
+	essentialsContext := ""
+	if len(travelEssentials) > 0 {
+		essentialsContext = "\nUSER'S PERSONAL SPACE TRAVEL ESSENTIALS CHECKLIST (ALWAYS INCLUDE THESE ITEMS IN packing_items!):\n- " + strings.Join(travelEssentials, "\n- ") + "\n"
+	}
 
 	existingContext := ""
 	if existing != nil {
@@ -510,7 +911,7 @@ TRIP DETAILS:
 
 DESTINATION WEATHER FORECAST:
 %s
-
+%s
 USER'S WARDROBE CATALOG (JSON):
 %s
 %s
@@ -542,9 +943,9 @@ STRICT RESPONSE RULES:
 }
 2. NEVER invent fake UUIDs for wardrobe_item_id or outfit_item_ids — ONLY use exact IDs present in the WARDROBE CATALOG!
 3. Aim for smart capsule re-wear (reusing shoes, outerwear, and versatile bottoms across days).
-4. Include practical essentials (toiletries, chargers, underwear/socks, pajamas, weather gear).`,
+4. Always include every item from the user's Personal Space Travel Essentials checklist above (if provided), plus practical basics.`,
 		destination, startDate, endDate, daysCount, occasionNotes,
-		string(weatherJSON), string(catalogJSON), existingContext,
+		string(weatherJSON), essentialsContext, string(catalogJSON), existingContext,
 	)
 
 	prompt := strings.TrimSpace(userMessage)
@@ -616,28 +1017,33 @@ STRICT RESPONSE RULES:
 }
 
 func (a *AIClient) generateText(ctx context.Context, model string, payload map[string]any) (string, error) {
+	txt, _, err := a.generateTextWithGrounding(ctx, model, payload)
+	return txt, err
+}
+
+func (a *AIClient) generateTextWithGrounding(ctx context.Context, model string, payload map[string]any) (string, []string, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	endpoint := fmt.Sprintf("%s/%s:generateContent?key=%s", geminiAPIBase, model, a.apiKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gemini model %s returned HTTP %d", model, resp.StatusCode)
+		return "", nil, fmt.Errorf("gemini model %s returned HTTP %d", model, resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -647,13 +1053,29 @@ func (a *AIClient) generateText(ctx context.Context, model string, payload map[s
 					Text string `json:"text"`
 				} `json:"parts"`
 			} `json:"content"`
+			GroundingMetadata *struct {
+				GroundingChunks []struct {
+					Web *struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
 		} `json:"candidates"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var sb strings.Builder
+	var urls []string
 	for _, c := range parsed.Candidates {
+		if c.GroundingMetadata != nil {
+			for _, ch := range c.GroundingMetadata.GroundingChunks {
+				if ch.Web != nil && strings.HasPrefix(ch.Web.URI, "https://") {
+					urls = append(urls, ch.Web.URI)
+				}
+			}
+		}
 		for _, p := range c.Content.Parts {
 			sb.WriteString(p.Text)
 		}
@@ -663,9 +1085,9 @@ func (a *AIClient) generateText(ctx context.Context, model string, payload map[s
 	}
 	out := strings.TrimSpace(sb.String())
 	if out == "" {
-		return "", errors.New("gemini returned empty response")
+		return "", urls, errors.New("gemini returned empty response")
 	}
-	return out, nil
+	return out, urls, nil
 }
 
 // extractJSONObject strips optional markdown code fences and locates the outermost JSON object.

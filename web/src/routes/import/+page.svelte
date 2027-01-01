@@ -2,8 +2,6 @@
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		apiFetch,
-		type PickerMediaItem,
-		type PickerSession,
 		type SharedAlbumPhoto,
 		type WardrobeItem
 	} from '$lib/api';
@@ -17,47 +15,16 @@
 	let recentItems = $state<WardrobeItem[]>([]);
 	let inspectItem = $state<WardrobeItem | null>(null);
 
-	// Shared Album Importer state
+	// Shared Album Importer state (zero-auth!)
 	let albumUrl = $state('');
 	let previewingAlbum = $state(false);
 	let albumPhotos = $state<SharedAlbumPhoto[]>([]);
 	let selectedAlbumUrls = $state<Set<string>>(new Set());
 	let importingAlbum = $state(false);
 
-	// Google Photos Picker API state
-	let gphotosConfigured = $state(false);
-	let gphotosConnected = $state(false);
-	let gphotosRedirectUri = $state('');
-	let pickerSession = $state<PickerSession | null>(null);
-	let pickerItems = $state<PickerMediaItem[]>([]);
-	let pollingPicker = $state(false);
-	let importingPicker = $state(false);
-	let pollTimer: ReturnType<typeof setInterval> | null = null;
-
-	async function loadGooglePhotosStatus() {
-		try {
-			const st = await apiFetch<{
-				configured: boolean;
-				connected: boolean;
-				redirect_uri: string;
-			}>('/api/import/google-photos/status');
-			gphotosConfigured = st.configured;
-			gphotosConnected = st.connected;
-			gphotosRedirectUri = st.redirect_uri;
-		} catch {
-			// ignore
-		}
-	}
-
 	async function checkWebShareInbox() {
 		if (typeof window === 'undefined' || !('caches' in window)) return;
 		const params = new URLSearchParams(window.location.search);
-		if (params.get('gphotos') === 'connected') {
-			okMsg = 'Google Photos connected! Click "Open Google Photos Picker" to choose photos.';
-		}
-		if (params.get('gphotos_error')) {
-			errorMsg = `Google Photos connect returned: ${params.get('gphotos_error')}`;
-		}
 		if (params.get('shared') !== '1') return;
 
 		try {
@@ -82,13 +49,24 @@
 		}
 	}
 
+	function handleWindowPaste(e: ClipboardEvent) {
+		const files = e.clipboardData?.files ? Array.from(e.clipboardData.files) : [];
+		const images = files.filter((f) => f.type.startsWith('image/'));
+		if (images.length > 0) {
+			e.preventDefault();
+			uploadFiles(images, 'upload');
+		}
+	}
+
 	onMount(() => {
-		loadGooglePhotosStatus();
 		checkWebShareInbox();
+		window.addEventListener('paste', handleWindowPaste);
 	});
 
 	onDestroy(() => {
-		if (pollTimer) clearInterval(pollTimer);
+		if (typeof window !== 'undefined') {
+			window.removeEventListener('paste', handleWindowPaste);
+		}
 	});
 
 	async function uploadFiles(files: FileList | File[], sourceType: 'upload' | 'camera' | 'share') {
@@ -196,81 +174,32 @@
 			importingAlbum = false;
 		}
 	}
-
-	// --- Google Photos Picker API ---
-	async function startGooglePhotosPicker() {
-		errorMsg = '';
-		okMsg = '';
-		try {
-			const res = await apiFetch<{ session: PickerSession }>('/api/import/google-photos/session', {
-				method: 'POST'
-			});
-			pickerSession = res.session;
-			pickerItems = [];
-			if (res.session.pickerUri) {
-				window.open(res.session.pickerUri, '_blank', 'noopener,noreferrer');
-			}
-			beginPickerPolling(res.session.id);
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Could not start Google Photos Picker session';
-		}
-	}
-
-	function beginPickerPolling(sessionId: string) {
-		if (pollTimer) clearInterval(pollTimer);
-		pollingPicker = true;
-		pollTimer = setInterval(async () => {
-			try {
-				const res = await apiFetch<{ session: PickerSession; items: PickerMediaItem[] }>(
-					`/api/import/google-photos/session/${encodeURIComponent(sessionId)}`
-				);
-				pickerSession = res.session;
-				if (res.session.mediaItemsSet) {
-					pickerItems = res.items ?? [];
-					pollingPicker = false;
-					if (pollTimer) {
-						clearInterval(pollTimer);
-						pollTimer = null;
-					}
-				}
-			} catch {
-				// keep polling quietly
-			}
-		}, 3500);
-	}
-
-	async function importSelectedPickerItems() {
-		if (!pickerSession || pickerItems.length === 0 || importingPicker) return;
-		importingPicker = true;
-		errorMsg = '';
-		try {
-			const res = await apiFetch<{ items: WardrobeItem[]; errors?: string[] }>(
-				`/api/import/google-photos/session/${encodeURIComponent(pickerSession.id)}/import`,
-				{
-					method: 'POST',
-					body: JSON.stringify({ items: pickerItems })
-				}
-			);
-			recentItems = [...(res.items ?? []), ...recentItems];
-			okMsg = `Imported ${res.items.length} pieces from Google Photos!`;
-			pickerSession = null;
-			pickerItems = [];
-		} catch (err) {
-			errorMsg = err instanceof Error ? err.message : 'Google Photos import failed';
-		} finally {
-			importingPicker = false;
-		}
-	}
 </script>
 
 <div class="page-header">
 	<div>
 		<h1 class="page-title">Import Pieces</h1>
 		<p class="page-subtitle">
-			Every photo gets an automatic <strong>Instant Cutout</strong> + <strong>Gemini Vision auto-tag</strong>, with optional 1-tap <strong>Studio Polish</strong>.
+			Every photo gets an automatic <strong>Instant Cutout</strong> + <strong>Gemini Vision auto-tag</strong>, with 1-tap <strong>Studio Polish</strong> &amp; <strong>Virtual Try-On</strong>.
 		</p>
 	</div>
-	<a class="btn btn-sm" href="/">View Closet →</a>
+	<div class="row">
+		<a class="btn btn-soft btn-sm" href="/routines">⚡ Auto-Sync Routines</a>
+		<a class="btn btn-sm" href="/">View Closet →</a>
+	</div>
+</div>
+
+<div class="card sync-callout" style="margin-bottom:.9rem;">
+	<div class="row">
+		<div style="flex:1; min-width:220px;">
+			<strong>Want hands-free syncing?</strong>
+			<p class="muted" style="margin:.18rem 0 0; font-size:.86rem;">
+				Paste your Google Photos Closet album link into your <strong>Personal Space</strong> tile once — then your
+				<strong>AI Sync Routine</strong> automatically adds new clothes, runs Studio Polish, and archives removed photos!
+			</p>
+		</div>
+		<a class="btn btn-primary btn-sm" href="/space">Open Personal Space →</a>
+	</div>
 </div>
 
 {#if errorMsg}<div class="error-banner" style="margin-bottom:.85rem;">{errorMsg}</div>{/if}
@@ -278,14 +207,14 @@
 {#if uploadStatus}<div class="card" style="margin-bottom:.85rem; text-align:center;">✨ {uploadStatus}</div>{/if}
 
 <div class="ingest-grid">
-	<!-- Path 1: Camera, Multi-File Upload & Web Share Target -->
+	<!-- Path 1: Camera, Paste, Multi-File Upload & PWA Share Target -->
 	<section class="card">
 		<div class="row" style="margin-bottom:.4rem;">
-			<h2 style="margin:0; font-size:1.08rem;">1. Camera &amp; Photo Upload</h2>
-			<span class="pill pill-accent">Instant</span>
+			<h2 style="margin:0; font-size:1.08rem;">1. Camera, Paste &amp; Photo Upload</h2>
+			<span class="pill pill-accent">Instant · Ctrl/Cmd+V</span>
 		</div>
 		<p class="muted" style="margin:0 0 .85rem; font-size:.87rem;">
-			Snap right from your phone camera, drag-and-drop multiple photos, or install Closet as a PWA to share photos directly from your phone's Share Sheet!
+			Snap from your phone camera, paste a screenshot (<code>Ctrl+V</code> / <code>⌘V</code>), drag-and-drop multiple photos, or share photos directly from your phone's Share Sheet!
 		</p>
 
 		<div
@@ -300,7 +229,7 @@
 			ondragleave={() => (dragActive = false)}
 			ondrop={handleDrop}
 		>
-			<p style="margin:0 0 .75rem; font-weight:600;">Drop clothing photos here</p>
+			<p style="margin:0 0 .75rem; font-weight:600;">Drop or paste clothing photos anywhere on this page</p>
 			<div class="row" style="justify-content:center;">
 				<label class="btn btn-primary btn-sm">
 					📷 Snap Photo
@@ -326,14 +255,14 @@
 		</div>
 	</section>
 
-	<!-- Path 2: Public Google Photos Shared Album URL -->
+	<!-- Path 2: Zero-Auth Google Photos Shared Album URL -->
 	<section class="card">
 		<div class="row" style="margin-bottom:.4rem;">
 			<h2 style="margin:0; font-size:1.08rem;">2. Google Photos Shared Album Link</h2>
-			<span class="pill pill-ok">No Setup</span>
+			<span class="pill pill-ok">Zero Auth</span>
 		</div>
 		<p class="muted" style="margin:0 0 .85rem; font-size:.87rem;">
-			Create a "Closet" album in Google Photos, turn on link sharing, and paste the <code>photos.app.goo.gl/...</code> link below to pick &amp; import!
+			Turn on link sharing on a Google Photos album and paste the <code>photos.app.goo.gl/...</code> link below for a one-time pick &amp; import — or save it in your <strong>Closet Clothes</strong> tile for automatic Routine syncing.
 		</p>
 
 		<form class="row" onsubmit={previewAlbum}>
@@ -398,69 +327,13 @@
 			</div>
 		{/if}
 	</section>
-
-	<!-- Path 3: Official Google Photos Picker API -->
-	<section class="card">
-		<div class="row" style="margin-bottom:.4rem;">
-			<h2 style="margin:0; font-size:1.08rem;">3. Google Photos Picker</h2>
-			<span class="pill">Official API</span>
-		</div>
-		<p class="muted" style="margin:0 0 .85rem; font-size:.87rem;">
-			Select private photos directly inside Google's official Picker without making an album public.
-		</p>
-
-		{#if !gphotosConfigured}
-			<p class="muted" style="font-size:.84rem;">Google OAuth is not configured on this server.</p>
-		{:else if !gphotosConnected}
-			<div class="row">
-				<a class="btn btn-soft btn-sm" href="/api/import/google-photos/oauth/start">
-					Connect Google Photos
-				</a>
-			</div>
-			<p class="muted" style="margin:.6rem 0 0; font-size:.76rem;">
-				Note: Uses incremental read-only scope (separate from login). Requires Google Photos Picker API enabled and redirect URI <code>{gphotosRedirectUri}</code>.
-			</p>
-		{:else}
-			<div class="row">
-				<button type="button" class="btn btn-primary btn-sm" onclick={startGooglePhotosPicker}>
-					Open Google Photos Picker
-				</button>
-				{#if pollingPicker}
-					<span class="pill pill-accent">Waiting for your selection in Google Photos...</span>
-				{/if}
-			</div>
-
-			{#if pickerSession?.pickerUri && pollingPicker}
-				<p class="muted" style="margin:.6rem 0 0; font-size:.84rem;">
-					Didn't open automatically? <a href={pickerSession.pickerUri} target="_blank" rel="noopener noreferrer">Open Picker tab →</a>
-				</p>
-			{/if}
-
-			{#if pickerItems.length > 0}
-				<div style="margin-top:.75rem;">
-					<div class="row" style="margin-bottom:.5rem;">
-						<strong>{pickerItems.length} photos ready to import</strong>
-						<div class="spacer"></div>
-						<button
-							type="button"
-							class="btn btn-primary btn-sm"
-							disabled={importingPicker}
-							onclick={importSelectedPickerItems}
-						>
-							{importingPicker ? 'Importing...' : `Import All (${pickerItems.length})`}
-						</button>
-					</div>
-				</div>
-			{/if}
-		{/if}
-	</section>
 </div>
 
 {#if recentItems.length > 0}
 	<section style="margin-top:1.25rem;">
 		<h2 style="margin:0 0 .65rem; font-size:1.1rem;">Just Imported ({recentItems.length})</h2>
 		<p class="muted" style="margin:0 0 .75rem; font-size:.86rem;">
-			Tap any piece to edit AI tags or run ✨ <strong>Studio Polish</strong>.
+			Tap any piece to edit AI tags, run ✨ <strong>Studio Polish</strong>, or try it on.
 		</p>
 		<div class="recent-grid">
 			{#each recentItems as it (it.id)}
@@ -470,7 +343,7 @@
 					</div>
 					<div class="recent-meta">
 						<strong>{it.title}</strong>
-						<span class="muted">{it.category} · {(it.colors || []).join(', ')}</span>
+						<span class="muted">{it.garment_slot} · {(it.colors || []).join(', ')}</span>
 					</div>
 				</button>
 			{/each}
@@ -486,6 +359,10 @@
 />
 
 <style>
+	.sync-callout {
+		background: var(--accent-soft);
+		border-color: color-mix(in oklab, var(--accent) 28%, transparent);
+	}
 	.ingest-grid {
 		display: grid;
 		grid-template-columns: 1fr;

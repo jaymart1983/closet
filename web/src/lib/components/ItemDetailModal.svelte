@@ -2,6 +2,8 @@
 	import {
 		apiFetch,
 		CATEGORIES,
+		GARMENT_SLOTS,
+		type GarmentSlot,
 		type WardrobeCategory,
 		type WardrobeItem
 	} from '$lib/api';
@@ -31,6 +33,7 @@
 
 	let title = $state('');
 	let category = $state<WardrobeCategory>('other');
+	let garmentSlot = $state<GarmentSlot>('upper');
 	let subcategory = $state('');
 	let colorsText = $state('');
 	let pattern = $state('');
@@ -46,6 +49,7 @@
 		if (item) {
 			title = item.title;
 			category = item.category;
+			garmentSlot = item.garment_slot || 'upper';
 			subcategory = item.subcategory || '';
 			colorsText = (item.colors || []).join(', ');
 			pattern = item.pattern || 'solid';
@@ -133,6 +137,7 @@
 				body: JSON.stringify({
 					title: title.trim(),
 					category,
+					garment_slot: garmentSlot,
 					subcategory: subcategory.trim(),
 					colors: colorsText.split(',').map((s) => s.trim()).filter(Boolean),
 					pattern: pattern.trim(),
@@ -260,6 +265,13 @@
 					</div>
 
 					<div class="row" style="margin-top:.55rem;">
+						<a
+							class="btn btn-soft btn-sm"
+							href={`/try-on?item_id=${encodeURIComponent(item.id)}`}
+							onclick={onClose}
+						>
+							👗 Try On Me
+						</a>
 						<button
 							type="button"
 							class="btn btn-sm"
@@ -296,6 +308,14 @@
 
 					<div class="two-col">
 						<div>
+							<label class="label" for="it-slot">Try-On Garment Slot</label>
+							<select id="it-slot" class="select" bind:value={garmentSlot}>
+								{#each GARMENT_SLOTS.filter((s) => s.id !== 'all') as s (s.id)}
+									<option value={s.id}>{s.label}</option>
+								{/each}
+							</select>
+						</div>
+						<div>
 							<label class="label" for="it-cat">Category</label>
 							<select id="it-cat" class="select" bind:value={category}>
 								{#each CATEGORIES.filter((c) => c.id !== 'all') as c (c.id)}
@@ -303,10 +323,11 @@
 								{/each}
 							</select>
 						</div>
-						<div>
-							<label class="label" for="it-sub">Subcategory</label>
-							<input id="it-sub" class="input" bind:value={subcategory} placeholder="e.g. cashmere sweater" />
-						</div>
+					</div>
+
+					<div>
+						<label class="label" for="it-sub">Subcategory</label>
+						<input id="it-sub" class="input" bind:value={subcategory} placeholder="e.g. cashmere sweater" />
 					</div>
 
 					<div class="two-col">

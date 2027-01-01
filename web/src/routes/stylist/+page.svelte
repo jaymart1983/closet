@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { AiChatComposer } from '@mwap/ui';
 	import {
+		AI_COMPOSER_MODELS,
 		apiFetch,
 		weatherEmoji,
 		type Outfit,
@@ -11,7 +13,6 @@
 		type WardrobeItem,
 		type WeatherSnapshot
 	} from '$lib/api';
-	import AiChatComposer from '$lib/components/AiChatComposer.svelte';
 	import ItemDetailModal from '$lib/components/ItemDetailModal.svelte';
 
 	let items = $state<WardrobeItem[]>([]);
@@ -251,6 +252,7 @@
 				>
 					⚙ Considerations ({prefs?.considerations.filter((c) => c.enabled).length ?? 0})
 				</button>
+				<a class="pill" href="/space" style="text-decoration:none;">✨ Linked: My Style Tile</a>
 			</div>
 		</div>
 
@@ -399,6 +401,14 @@
 										>
 											{savedOutfitKeys[savedKey] ? '✓ Saved Outfit' : 'Save Outfit'}
 										</button>
+										{#if outfit.item_ids.length > 0}
+											<a
+												class="btn btn-soft btn-sm"
+												href={`/try-on?item_ids=${encodeURIComponent(outfit.item_ids.join(','))}`}
+											>
+												👗 Try On Look
+											</a>
+										{/if}
 										{#if prefs?.enable_laundry_tracking}
 											<button
 												type="button"
@@ -427,12 +437,12 @@
 	<div class="composer-dock">
 		<AiChatComposer
 			bind:value={promptText}
-			bind:model={selectedModel}
-			{busy}
+			bind:selectedModel={selectedModel}
+			models={AI_COMPOSER_MODELS}
+			loading={busy}
 			placeholder="Ask your stylist... (e.g. Casual coffee & museum walk today)"
-			attachLabel="Toggle styling considerations"
-			onAttachClick={() => (showConsiderations = !showConsiderations)}
-			onSubmit={handleSend}
+			onPlusClick={() => (showConsiderations = !showConsiderations)}
+			onSend={({ text, model }) => handleSend(text, model)}
 		/>
 	</div>
 </div>

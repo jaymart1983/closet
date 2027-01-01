@@ -1,13 +1,14 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { AiChatComposer } from '@mwap/ui';
 	import {
+		AI_COMPOSER_MODELS,
 		apiFetch,
 		weatherEmoji,
 		type PackingItem,
 		type PackingTrip,
 		type WardrobeItem
 	} from '$lib/api';
-	import AiChatComposer from '$lib/components/AiChatComposer.svelte';
 
 	let items = $state<WardrobeItem[]>([]);
 	let trips = $state<PackingTrip[]>([]);
@@ -175,7 +176,10 @@
 	<div class="page-header" style="margin-bottom:.75rem;">
 		<div>
 			<h1 class="page-title">Smart Packing Lists</h1>
-			<p class="page-subtitle">Capsule packing plans matched to destination weather and your real closet.</p>
+			<p class="page-subtitle">
+				Capsule packing plans matched to destination weather, your real closet, and your
+				<a href="/space" style="color:var(--accent); font-weight:600;">Travel Essentials</a> tile.
+			</p>
 		</div>
 		<button
 			type="button"
@@ -440,14 +444,14 @@
 	<div class="composer-dock">
 		<AiChatComposer
 			bind:value={chatInput}
-			bind:model={selectedModel}
-			{busy}
+			bind:selectedModel={selectedModel}
+			models={AI_COMPOSER_MODELS}
+			loading={busy}
 			placeholder={activeTrip && !showNewForm
 				? 'Refine this list... (e.g. Add one rain jacket and swap heels for comfy flats)'
 				: 'Or describe your trip directly: 5 days in Seattle for a conference & sightseeing...'}
-			attachLabel="Open structured trip form"
-			onAttachClick={() => (showNewForm = true)}
-			onSubmit={handleComposerSubmit}
+			onPlusClick={() => (showNewForm = true)}
+			onSend={({ text, model }) => handleComposerSubmit(text, model)}
 		/>
 	</div>
 </div>

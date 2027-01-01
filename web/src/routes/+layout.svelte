@@ -2,7 +2,7 @@
 	import '../app.css';
 	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/stores';
-	import { AppShell, SignInCard, type NavItem } from '@mwap/ui';
+	import { AppShell, SignInCard, type NavItem, type ProfileMenuItem } from '@mwap/ui';
 	import { apiFetch, fetchAuthState, type AuthState, type AuthUser } from '$lib/api';
 	import { closetTheme } from '$lib/theme.svelte';
 
@@ -58,12 +58,24 @@
 
 	let currentPath = $derived($page.url.pathname);
 	let nextPath = $derived($page.url.pathname + $page.url.search);
+
+	// First 5 appear on mobile bottom bar; all appear in desktop sidebar
 	let navItems = $derived<NavItem[]>([
 		{ href: '/', label: 'Closet' },
+		{ href: '/space', label: 'Space' },
+		{ href: '/try-on', label: 'Try-On' },
+		{ href: '/explore', label: 'Explore' },
 		{ href: '/stylist', label: 'Stylist' },
 		{ href: '/packing', label: 'Packing' },
-		{ href: '/import', label: 'Import' },
-		{ href: '/settings', label: 'Settings' }
+		{ href: '/routines', label: 'Routines' },
+		{ href: '/import', label: 'Import' }
+	]);
+
+	// Mobile-friendly quick links inside Profile menu for secondary routes
+	let extraUserItems = $derived<ProfileMenuItem[]>([
+		{ href: '/packing', label: 'Smart Packing Lists' },
+		{ href: '/routines', label: 'AI Routines' },
+		{ href: '/import', label: 'Import Pieces' }
 	]);
 </script>
 
@@ -76,7 +88,7 @@
 {:else if !auth || !auth.authenticated}
 	<SignInCard
 		appName={auth?.app_name ?? 'Closet'}
-		tagline="Personal AI wardrobe, boutique outfit stylist, and smart packing list planner."
+		tagline="Personal Space, Virtual Try-On Fitting Room, AI Style Explore, Boutique Stylist & Smart Packing."
 		logoSrc="/logo.svg"
 		{nextPath}
 		error={auth &&
@@ -109,15 +121,18 @@
 		{currentPath}
 		{navItems}
 		user={auth.user}
+		settingsHref="/settings"
 		profileHref="/settings#profile"
 		accountHref="/settings#account"
 		notificationsHref="/settings#stylist"
+		{extraUserItems}
 		version={auth.version}
 		showInstallPrompt={true}
 		onLogout={handleLogout}
 	>
 		{#snippet headerActions()}
-			<a class="btn btn-primary btn-sm" href="/import">+ Add Piece</a>
+			<a class="btn btn-soft btn-sm" href="/try-on">👗 Fitting Room</a>
+			<a class="btn btn-primary btn-sm" href="/import">+ Add</a>
 		{/snippet}
 
 		<div class="container">

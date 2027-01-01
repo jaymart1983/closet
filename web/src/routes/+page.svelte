@@ -2,10 +2,10 @@
 	import { onMount } from 'svelte';
 	import {
 		apiFetch,
-		CATEGORIES,
+		GARMENT_SLOTS,
+		type GarmentSlot,
 		type Outfit,
 		type StylistPreferences,
-		type WardrobeCategory,
 		type WardrobeItem
 	} from '$lib/api';
 	import ItemDetailModal from '$lib/components/ItemDetailModal.svelte';
@@ -17,7 +17,7 @@
 	let errorMsg = $state('');
 
 	let activeTab = $state<'wardrobe' | 'outfits'>('wardrobe');
-	let selectedCategory = $state<'all' | WardrobeCategory>('all');
+	let selectedSlot = $state<'all' | GarmentSlot>('all');
 	let search = $state('');
 	let favoritesOnly = $state(false);
 	let hideLaundry = $state(false);
@@ -48,7 +48,7 @@
 
 	const filteredItems = $derived(
 		items.filter((it) => {
-			if (selectedCategory !== 'all' && it.category !== selectedCategory) return false;
+			if (selectedSlot !== 'all' && it.garment_slot !== selectedSlot) return false;
 			if (favoritesOnly && !it.favorite) return false;
 			if (hideLaundry && it.in_laundry) return false;
 			const q = search.trim().toLowerCase();
@@ -56,6 +56,7 @@
 				const hay = [
 					it.title,
 					it.category,
+					it.garment_slot,
 					it.subcategory,
 					it.pattern,
 					it.notes,
@@ -173,15 +174,15 @@
 			{/if}
 		</div>
 
-		<div class="chip-bar" role="tablist" aria-label="Wardrobe categories">
-			{#each CATEGORIES as cat (cat.id)}
+		<div class="chip-bar" role="tablist" aria-label="Garment slots">
+			{#each GARMENT_SLOTS as slot (slot.id)}
 				<button
 					type="button"
 					class="chip"
-					class:active={selectedCategory === cat.id}
-					onclick={() => (selectedCategory = cat.id)}
+					class:active={selectedSlot === slot.id}
+					onclick={() => (selectedSlot = slot.id)}
 				>
-					{cat.label}
+					{slot.label}
 				</button>
 			{/each}
 		</div>
@@ -196,12 +197,13 @@
 			<img src="/logo.svg" alt="" width="64" height="64" />
 			<h2>Welcome to your digital closet</h2>
 			<p class="muted">
-				Snap a photo, paste a Google Photos shared album link, or pick photos from your phone.
-				Every piece gets an instant studio cutout and automatic AI tagging.
+				Link your Google Photos album in <strong>Personal Space</strong> for automatic AI syncing,
+				or snap/upload pieces right away. Every garment gets an instant studio cutout and AI tags ready for Virtual Try-On!
 			</p>
 			<div class="row" style="justify-content:center; margin-top:.5rem;">
-				<a class="btn btn-primary" href="/import">Import Your First Pieces</a>
-				<a class="btn" href="/settings#stylist">Set Home Weather &amp; Style Rules</a>
+				<a class="btn btn-primary" href="/space">Open Personal Space</a>
+				<a class="btn" href="/import">+ Add Pieces Now</a>
+				<a class="btn btn-soft" href="/routines">AI Sync Routines</a>
 			</div>
 		</div>
 	{:else if filteredItems.length === 0}
@@ -211,7 +213,7 @@
 				type="button"
 				class="btn btn-sm"
 				onclick={() => {
-					selectedCategory = 'all';
+					selectedSlot = 'all';
 					search = '';
 					favoritesOnly = false;
 					hideLaundry = false;
@@ -251,12 +253,24 @@
 						{/if}
 					</div>
 					<div class="garment-meta">
-						<h3 class="garment-title">{it.title}</h3>
-						<div class="garment-sub">
-							<span>{it.subcategory || it.category}</span>
-							{#if it.colors?.length}
-								<span>· {it.colors[0]}</span>
-							{/if}
+						<div class="garment-meta-top">
+							<div style="min-width:0; flex:1;">
+								<h3 class="garment-title">{it.title}</h3>
+								<div class="garment-sub">
+									<span>{it.garment_slot || it.category}</span>
+									{#if it.colors?.length}
+										<span>· {it.colors[0]}</span>
+									{/if}
+								</div>
+							</div>
+							<a
+								class="tryon-mini"
+								href={`/try-on?item_id=${encodeURIComponent(it.id)}`}
+								onclick={(e) => e.stopPropagation()}
+								title="Try this piece on in Fitting Room"
+							>
+								Try On
+							</a>
 						</div>
 					</div>
 				</article>
@@ -461,8 +475,28 @@
 		color: var(--warn);
 	}
 	.garment-meta {
-		padding: 0.65rem 0.75rem 0.75rem;
+		padding: 0.6rem 0.7rem 0.7rem;
 		border-top: 1px solid var(--border-subtle);
+	}
+	.garment-meta-top {
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+	}
+	.tryon-mini {
+		flex-shrink: 0;
+		font-size: 0.72rem;
+		font-weight: 700;
+		padding: 0.22rem 0.5rem;
+		border-radius: var(--r-pill);
+		background: var(--accent-soft);
+		color: var(--accent);
+		text-decoration: none;
+		border: 1px solid color-mix(in oklab, var(--accent) 26%, transparent);
+	}
+	.tryon-mini:hover {
+		background: var(--accent);
+		color: var(--accent-ink);
 	}
 	.garment-title {
 		margin: 0;
